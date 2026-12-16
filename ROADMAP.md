@@ -81,6 +81,12 @@
 - [x] CSS `selector` on snapshot nodes (for actions)
 - [x] **Intent-aware `ask`** — pass a question, get relevant blocks + score
 - [x] **Token & cost section** — benchmarked savings vs naive reads (see README)
+- [x] **Benchmark harness** — `python3 tools/bench.py` (stdlib-only):
+      serve idle RSS (pre-CDP), cold-vs-cold fetch per engine (fresh
+      profile + cache-busting flags, warmup discarded, median), and
+      Cloudflare pass/challenge/error heuristic per rig (headless vs
+      `--cdp-url` headed). Cells under n gates are INCONCLUSIVE, never
+      pass/fail. Baseline + method: [docs/benchmarks.md](docs/benchmarks.md)
 - [x] **Page summarization** — LLM-less extractive summary
       (`lightbrowse summarize <url>`, TF×position scoring, timestamp-noise
       filter; no model, no API)
@@ -124,6 +130,15 @@
 - [x] **press(key)** — `Input.dispatchKeyEvent` (Enter/Tab/Backspace/...)
 - [x] **submit(selector)** — `form.requestSubmit()`
 - [x] **persistent profile** — logins survive restarts (graceful Browser.close)
+- [x] **named profiles** — `profile create|list|health` registry
+      (`~/.config/lightbrowse/profiles/`, dirs 0700, registry 0600);
+      `--profile-name` resolves at launch (unknown name = hard error,
+      never a temp fallback; path+name together = error); health is
+      metadata-only (exists/size/cookies-file/lock/last-used — no browser
+      spawn, no login claim). Runbooks bind to their recording profile
+      (memory schema v3) and refuse replay under any other profile.
+      Browser login-probe PARKED: revive needs an owner-configured check
+      URL per profile + ≥19/20 correct on fixture.
 - [x] **stealth** — clean UA, webdriver/plugins/chrome spoof (bot.sannysoft ✓)
 - [x] **runbooks** — auto-record action trail → save/run/list/get recipes;
       selector fallbacks + {{VAR}} substitution; final-state verification
@@ -142,7 +157,32 @@
       (never closes/kills it); `--preload` injects JS before app scripts
 - [x] **navigate hardening** — errors only surface when the final retry
       fails; `Page.getFrameTree` retried with backoff; SPA settle wait
-- [ ] **waits** — wait-for-selector / network-idle helpers
+- [x] **waits** — `wait_for` step-sync: poll selector-visible / text /
+      url-contains / JS-truthy every `poll_ms` (default 100) until the
+      explicit `timeout_ms` (default 10s, max 60s); timeout returns
+      `ok:false` (never a false pass), records a trail step so runbooks
+      replay the sync point. Legacy blind `wait {ms}` steps still replay.
+      (MCP `wait_for` / HTTP `POST /v1/wait_for` / runbook `wait_for` step)
+- [ ] **network-idle wait** — PARKED: no trustworthy in-flight request
+      counter yet; a wrong network-idle creates false-passes worse than
+      none. Revive when network capture gains a stable inflight counter
+      with <5% false-pass on an SPA fixture.
+- [x] **operation audit** — opt-in append-only JSONL (`--audit-log` /
+      `LIGHTBROWSE_AUDIT_LOG`): navigate/click/click_at/type/press/submit/
+      evaluate/wait_for with seq/ts/session/profile/query-stripped URL/
+      selector/ok/duration; typed text recorded as length + secret flag
+      only (never the literal). Rotates at 10 MB to `<path>.1`. Export +
+      filters via `lightbrowse audit export`. Read APIs (MCP/HTTP) deferred.
+- [ ] **task recording (MP4)** — PARKED (rejected for now, not forgotten):
+      screencast frames are 6–30 MB/min of loose JPEGs without an encoder;
+      bundling ffmpeg would ≥3× the ~10 MB binary promise; video also
+      records on-screen secrets/2FA by design. Stillframes
+      (`screenshot`/`visual_snapshot`) cover review. Revive gates (ALL
+      required): 5 fps 720p ≤15 MB/min; action latency +≤10%; extra RAM
+      ≤100 MB; single authorized tab + explicit opt-in per runbook;
+      delete removes frames+video verifiably; ≥2 real tasks that stills
+      cannot serve. Bundled-encoder variant revive only if a pure-Rust
+      encoder adds <2 MB AND passes the same gates.
 
 ## Interfaces
 

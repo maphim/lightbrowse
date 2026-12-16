@@ -202,7 +202,7 @@ impl McpServer {
                     "serverInfo": {
                         "name": "lightbrowse",
                         "version": env!("CARGO_PKG_VERSION"),
-                        "description": "Featherweight browser MCP. 35 tools in 7 groups: [Read] fetch/extract/snapshot/search/ask — [Act] click/click_at/visual_snapshot/type/login/submit/press/evaluate/screenshot/page/current on live CDP tabs — [Download] download/downloads — [Research] research/memory/search — [Runbook] trail/clear + runbook/* — [Session] tabs/list + tab/close — [Network] proxy/get + proxy/set + network/capture + cookies — [Vault] vault/set + vault/list + vault/get + vault/delete (encrypted credentials). engine=auto picks fetch first, falls back to headless Chromium; engine=cdp keeps a live tab for actions. visual_snapshot = SoM numbered overlay for human-like vision agents; click_at = coordinate click; login = one-call username+password fill; fill_form = one-call any-form/survey fill (auto test data). Call the 'help' tool for the grouped catalog with use-cases."
+                        "description": "Featherweight browser MCP. 42 tools in 7 groups: [Read] fetch/extract/snapshot/search/ask — [Act] click/click_at/visual_snapshot/type/login/submit/press/wait_for/evaluate/screenshot/page/current on live CDP tabs — [Download] download/downloads — [Research] research/memory/search — [Runbook] trail/clear + runbook/* — [Session] tabs/list + tab/close — [Network] proxy/get + proxy/set + network/capture + cookies — [Vault] vault/set + vault/list + vault/get + vault/delete (encrypted credentials). engine=auto picks fetch first, falls back to headless Chromium; engine=cdp keeps a live tab for actions. visual_snapshot = SoM numbered overlay for human-like vision agents; click_at = coordinate click; login = one-call username+password fill; fill_form = one-call any-form/survey fill (auto test data); wait_for = explicit poll-until-condition step-sync. Call the 'help' tool for the grouped catalog with use-cases."
                     }
                 }
             })),
@@ -522,7 +522,7 @@ impl McpServer {
                 }
             }
             "help" => Ok(pretty(&json!({
-                "about": "lightbrowse — featherweight browser MCP. 35 tools in 7 groups.",
+                "about": "lightbrowse — featherweight browser MCP. 42 tools in 7 groups.",
                 "workflow": [
                     "1. navigate (engine=auto for plain pages, engine=cdp for JS/login-heavy apps)",
                     "2. snapshot / extract / ask to understand the page",
@@ -540,7 +540,7 @@ impl McpServer {
                     {
                         "tag": "[Act]",
                         "when": "operate on a live engine=cdp tab (login forms, buttons, JS state)",
-                        "tools": ["click", "click_at", "visual_snapshot", "type", "login", "fill_form", "submit", "press", "evaluate", "screenshot", "page/current"]
+                        "tools": ["click", "click_at", "visual_snapshot", "type", "login", "fill_form", "submit", "press", "wait_for", "evaluate", "screenshot", "page/current"]
                     },
                     {
                         "tag": "[Research]",
@@ -729,13 +729,17 @@ impl McpServer {
                     .ok_or("no active page — navigate first")?;
                 let steps_json = serde_json::to_string(&trail).map_err(|e| e.to_string())?;
                 let m = s.memory.as_ref().ok_or("browsing memory disabled")?;
-                m.save_runbook(&name, &url, &steps_json)
+                // Bind to the profile this process was launched with, so a
+                // later replay under a different identity is refused.
+                let profile = cdp.profile_name();
+                m.save_runbook(&name, &url, &steps_json, profile.as_deref())
                     .map_err(|e| e.to_string())?;
                 Ok(pretty(&json!({
                     "name": name,
                     "url": url,
                     "steps": trail.len(),
-                    "saved": true
+                    "saved": true,
+                    "profile": profile,
                 })))
             }
             "runbook/list" => {
@@ -743,7 +747,9 @@ impl McpServer {
                 let books = m.list_runbooks().map_err(|e| e.to_string())?;
                 let out: Vec<Value> = books
                     .into_iter()
-                    .map(|(name, url, _, cnt)| json!({ "name": name, "url": url, "success_count": cnt }))
+                    .map(|(name, url, _, cnt, profile)| {
+                        json!({ "name": name, "url": url, "success_count": cnt, "profile": profile })
+                    })
                     .collect();
                 Ok(pretty(&json!({ "runbooks": out })))
             }
@@ -751,12 +757,12 @@ impl McpServer {
                 let name = req_str(args, "name")?;
                 let m = s.memory.as_ref().ok_or("browsing memory disabled")?;
                 match m.get_runbook(&name).map_err(|e| e.to_string())? {
-                    Some((_, url, steps, cnt)) => {
+                    Some((_, url, steps, cnt, profile)) => {
                         let mut parsed: Value =
                             serde_json::from_str(&steps).map_err(|e| e.to_string())?;
-                        redact_secret_steps(&mut parsed);
+                        lightbrowse_cdp::redact_secret_steps(&mut parsed);
                         Ok(pretty(
-                            &json!({ "name": name, "url": url, "success_count": cnt, "steps": parsed }),
+                            &json!({ "name": name, "url": url, "success_count": cnt, "profile": profile, "steps": parsed }),
                         ))
                     }
                     None => Err(format!("runbook '{name}' not found")),
@@ -794,10 +800,17 @@ impl McpServer {
             "runbook/run" => {
                 let name = req_str(args, "name")?;
                 let m = s.memory.as_ref().ok_or("browsing memory disabled")?;
-                let (_, url, steps_json, _) = m
+                let (_, url, steps_json, _, bound_profile) = m
                     .get_runbook(&name)
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| format!("runbook '{name}' not found"))?;
+                // Profile binding: refuse BEFORE the first step touches a
+                // page under the wrong identity.
+                let cdp = require_cdp(&s)?;
+                lightbrowse_core::profiles::ensure_binding(
+                    bound_profile.as_deref(),
+                    cdp.profile_name().as_deref(),
+                )?;
                 let steps: Vec<lightbrowse_cdp::RunbookStep> =
                     serde_json::from_str(&steps_json).map_err(|e| e.to_string())?;
                 let mut vars: std::collections::HashMap<String, String> = args
@@ -1073,7 +1086,14 @@ impl McpServer {
                                 let steps_json =
                                     serde_json::to_string(&trail).map_err(|e| e.to_string())?;
                                 let rb_name = format!("login-{name}");
-                                if m.save_runbook(&rb_name, url, &steps_json).is_ok() {
+                                if m.save_runbook(
+                                    &rb_name,
+                                    url,
+                                    &steps_json,
+                                    cdp.profile_name().as_deref(),
+                                )
+                                .is_ok()
+                                {
                                     runbook_saved = json!(rb_name);
                                 }
                             }
@@ -1126,6 +1146,29 @@ impl McpServer {
                     .await
                     .map_err(|e| e.to_string())?;
                 Ok(pretty(&json!({ "key": key, "result": res })))
+            }
+            "wait_for" => {
+                // Explicit step-sync: poll until the condition holds or the
+                // timeout elapses. Timeout returns ok:false (not an error)
+                // so the agent can branch — never a silent sleep.
+                let cond = lightbrowse_cdp::WaitCondition {
+                    selector: opt_str(args, "selector"),
+                    text: opt_str(args, "text"),
+                    url_contains: opt_str(args, "url_contains"),
+                    expression: opt_str(args, "expression"),
+                    timeout_ms: args
+                        .get("timeout_ms")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(10_000),
+                    poll_ms: args.get("poll_ms").and_then(|v| v.as_u64()).unwrap_or(100),
+                };
+                let cdp = require_cdp(&s)?;
+                let session = opt_str(args, "session");
+                let res = cdp
+                    .wait_for(&cond, session.as_deref())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(pretty(&res))
             }
             "tabs/list" => {
                 let cdp = require_cdp(&s)?;
@@ -2107,6 +2150,23 @@ fn tools_schema() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "wait_for",
+            "description": "Explicit step-sync: poll the ACTIVE CDP tab until EVERY given condition holds (selector=visible element exists in any frame, text=body contains substring, url_contains=href contains substring, expression=JS truthy) or timeout_ms elapses (default 10000, max 60000; poll_ms default 100, clamp 50-2000). Returns {ok, found, waited_ms, polls} — timeout is ok:false, never an error and never a blind sleep. Records a wait_for step into the trail, so runbook/save replays the sync point.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "selector": { "type": "string", "description": "CSS selector that must match a visible element" },
+                    "text": { "type": "string", "description": "substring that must appear in document.body.innerText" },
+                    "url_contains": { "type": "string", "description": "substring that must appear in location.href" },
+                    "expression": { "type": "string", "description": "JS expression that must evaluate truthy" },
+                    "timeout_ms": { "type": "integer", "minimum": 0, "maximum": 60000, "default": 10000 },
+                    "poll_ms": { "type": "integer", "minimum": 50, "maximum": 2000, "default": 100 },
+                    "session": { "type": "string", "description": "optional session id (from navigate) to target its tab" }
+                },
+                "required": []
+            }
+        }),
+        json!({
             "name": "memory/recent",
             "description": "Most recently read pages.",
             "inputSchema": {
@@ -2284,6 +2344,7 @@ fn tools_schema() -> Vec<Value> {
         ("fill_form", "[Act]"),
         ("submit", "[Act]"),
         ("press", "[Act]"),
+        ("wait_for", "[Act]"),
         ("evaluate", "[Act]"),
         ("screenshot", "[Act]"),
         ("page/current", "[Act]"),
@@ -2325,24 +2386,8 @@ fn tools_schema() -> Vec<Value> {
     tools
 }
 
-/// Defense in depth for `runbook/get`: a step flagged `secret` never returns a
-/// literal, even if an older or imported runbook somehow still carries one.
-fn redact_secret_steps(steps: &mut Value) {
-    let Some(arr) = steps.as_array_mut() else {
-        return;
-    };
-    for step in arr.iter_mut() {
-        let is_secret = step
-            .get("secret")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if is_secret {
-            if let Some(obj) = step.as_object_mut() {
-                obj.insert("text".into(), Value::Null);
-            }
-        }
-    }
-}
+// `redact_secret_steps` moved to `lightbrowse_cdp` so HTTP `runbook/get`
+// shares the exact same defense-in-depth redaction as MCP.
 
 #[cfg(test)]
 mod tests {
@@ -2367,7 +2412,7 @@ mod tests {
             {"action": "type", "selector": "input.pass", "text": "leaked-pw", "secret": true,
              "secret_ref": "{{PASSWORD}}"}
         ]);
-        redact_secret_steps(&mut steps);
+        lightbrowse_cdp::redact_secret_steps(&mut steps);
         assert_eq!(steps[0]["text"], "alice");
         assert_eq!(steps[1]["text"], serde_json::Value::Null);
         assert_eq!(steps[1]["secret_ref"], "{{PASSWORD}}");

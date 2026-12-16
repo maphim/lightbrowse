@@ -4,6 +4,59 @@ All notable changes to lightbrowse are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Session-management wave (benchmarked against headed-profile agent-browser
+workflows; scope cut by measured gates — see ROADMAP for the parked items).
+
+### Added
+
+- **Named profiles** — `lightbrowse profile create|list|health` backed by a
+  registry at `~/.config/lightbrowse/profiles/profiles.json` (0600; profile
+  dirs 0700; `$LIGHTBROWSE_PROFILES_DIR` overrides the root). New global
+  `--profile-name` / `$LIGHTBROWSE_PROFILE_NAME` resolves the name at launch:
+  unknown names are a hard error (never a silent temp-profile fallback), and
+  path+name in any flag/env combination is an error. `health` is
+  metadata-only (exists/size/cookies-file/SingletonLock/last-used) — it does
+  not spawn a browser and does not claim a login state. Runbooks now bind to
+  the profile they were recorded under (memory schema v3,
+  `runbooks.profile`): replay under a different or no profile is refused
+  before step 1; legacy unbound runbooks still replay anywhere.
+- **Operation audit** — `--audit-log <path>` / `$LIGHTBROWSE_AUDIT_LOG`
+  (opt-in, off by default): append-only JSONL of actions (navigate, click,
+  click_at, type, press, submit, evaluate, wait_for) with seq/timestamp/
+  session/profile/query-stripped URL/selector/ok/duration. Typed text is
+  recorded as length + secret flag only — never the literal — and audit
+  failures never fail the action. Rotates at 10 MB to `<path>.1`.
+  `lightbrowse audit export` validates every line, reports skipped lines,
+  and filters by session/action/since (`--format json|jsonl`).
+- **`wait_for` step-sync** — poll selector-visible / body-text /
+  URL-contains / JS-truthy conditions (AND) every `poll_ms` (default 100,
+  clamp 50–2000) until the explicit `timeout_ms` (default 10s, max 60s).
+  Timeout returns `{ok:false, found:false, waited_ms, polls}` — never a
+  blind sleep and never a false pass. MCP `wait_for`, HTTP
+  `POST /v1/wait_for`, recorded into the trail so runbooks replay the sync
+  point. Legacy `wait {ms}` steps still replay.
+- **Benchmark harness** — `tools/bench.py` (stdlib-only): serve idle RSS
+  before CDP spawn, cold-vs-cold fetch per engine (fresh profile + fresh
+  memory DB + `--cache-ttl 0`, warmup discarded, median), Cloudflare
+  pass/challenge/error heuristic for headless vs `--cdp-url` headed rigs.
+  Under-sized cells are labelled INCONCLUSIVE. Baseline (v0.6.1, this
+  rig: idle 9 MB; cold fetch 135 ms fetch-engine / 2,153 ms cdp; VOZ
+  headless 1/20 pass) in `docs/benchmarks.md` +
+  `tools/bench-baseline-0.6.1.json`.
+
+### Fixed
+
+- One pre-existing `clippy::manual_unwrap_or` site in the CDP load-event
+  probe, rewritten as `Option::unwrap_or` (behaviour identical; surfaced
+  by newer clippy under `-D warnings`).
+
+### Deliberately not included
+
+- Silent MP4 tab recording — PARKED with numeric revive gates (ROADMAP).
+  No encoder is bundled; the ~10 MB single-binary promise stands.
+
 ## [0.6.1] — 2026-09-13
 
 Follow-up to 0.6.0: the reported savings now match the bytes on the wire, and `extract --mode text`

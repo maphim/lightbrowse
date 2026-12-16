@@ -59,6 +59,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/memory/recent", get(memory_recent))
         .route("/v1/current", get(current_page))
         .route("/v1/evaluate", get(evaluate))
+        .route("/v1/wait_for", axum::routing::post(wait_for))
         .route("/v1/screenshot", get(screenshot))
         .route("/v1/runbook/list", get(runbook_list))
         .route("/v1/runbook/get", get(runbook_get))
@@ -160,6 +161,8 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
         "cdp_navigations": cdp_navs,
         "tabs": cdp_tabs,
         "max_tabs": cdp_max_tabs,
+        "profile_name": state.config.profile_name,
+        "profile_dir": state.config.profile_dir.as_ref().map(|p| p.display().to_string()),
     }))
 }
 
@@ -706,6 +709,7 @@ fn openapi_spec() -> Value {
             "/v1/memory/search": { "get": { "summary": "BM25 over previously read pages", "parameters": [{"name": "query", "in": "query", "required": true, "schema": {"type": "string"}}], "responses": { "200": {"description": "hits"} } } },
             "/v1/current": { "get": { "summary": "Current CDP tab: url, title, text preview", "responses": { "200": {"description": "current page"} } } },
             "/v1/evaluate": { "get": { "summary": "Run JS on the active CDP tab", "parameters": [{"name": "expression", "in": "query", "required": true, "schema": {"type": "string"}}], "responses": { "200": {"description": "JS result"} } } },
+            "/v1/wait_for": { "post": { "summary": "Step-sync: poll until selector/text/url_contains/expression conditions hold or timeout_ms (default 10000, max 60000); timeout returns ok:false", "requestBody": { "content": { "application/json": { "schema": { "type": "object", "properties": { "selector": { "type": "string" }, "text": { "type": "string" }, "url_contains": { "type": "string" }, "expression": { "type": "string" }, "timeout_ms": { "type": "integer" }, "poll_ms": { "type": "integer" }, "session": { "type": "string" } } } } } }, "responses": { "200": {"description": "wait outcome {ok, found, waited_ms, polls}"} } } },
             "/v1/screenshot": { "get": { "summary": "Screenshot the active CDP tab", "responses": { "200": {"description": "PNG"} } } },
             "/v1/click": { "get": { "summary": "Click a CSS selector on the active tab", "parameters": [{"name": "selector", "in": "query", "required": true, "schema": {"type": "string"}}], "responses": { "200": {"description": "click result"} } } },
             "/v1/click_at": { "get": { "summary": "Click at viewport coordinates (CSS px) — the human-pointing action for SoM/vision", "parameters": [{"name": "x", "in": "query", "required": true, "schema": {"type": "number"}}, {"name": "y", "in": "query", "required": true, "schema": {"type": "number"}}], "responses": { "200": {"description": "click result"} } } },
@@ -753,11 +757,47 @@ async fn evaluate(
     Ok(Json(json!({ "result": res })).into_response())
 }
 
+#[derive(Deserialize)]
+struct WaitForBody {
+    selector: Option<String>,
+    text: Option<String>,
+    url_contains: Option<String>,
+    expression: Option<String>,
+    timeout_ms: Option<u64>,
+    poll_ms: Option<u64>,
+    session: Option<String>,
+}
+
+/// Explicit step-sync: poll the targeted tab until every given condition
+/// holds or `timeout_ms` (default 10000, max 60000) elapses. Timeout is a
+/// normal `{ok:false, found:false}` answer — never a blind sleep.
+async fn wait_for(
+    State(state): State<AppState>,
+    Json(body): Json<WaitForBody>,
+) -> Result<Response, ApiError> {
+    let cdp_session = resolve_cdp_session(&state, body.session.as_deref())?;
+    let cond = lightbrowse_cdp::WaitCondition {
+        selector: body.selector,
+        text: body.text,
+        url_contains: body.url_contains,
+        expression: body.expression,
+        timeout_ms: body.timeout_ms.unwrap_or(10_000),
+        poll_ms: body.poll_ms.unwrap_or(100),
+    };
+    let res = require_cdp(&state)?
+        .wait_for(&cond, cdp_session.as_deref())
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(res).into_response())
+}
+
 async fn runbook_list(State(state): State<AppState>) -> Result<Response, ApiError> {
     let books = state.memory.list_runbooks().map_err(ApiError::from)?;
     let out: Vec<Value> = books
         .into_iter()
-        .map(|(name, url, _, cnt)| json!({ "name": name, "url": url, "success_count": cnt }))
+        .map(|(name, url, _, cnt, profile)| {
+            json!({ "name": name, "url": url, "success_count": cnt, "profile": profile })
+        })
         .collect();
     Ok(Json(json!({ "runbooks": out })).into_response())
 }
@@ -772,11 +812,14 @@ async fn runbook_get(
     Query(q): Query<RunbookGetQuery>,
 ) -> Result<Response, ApiError> {
     match state.memory.get_runbook(&q.name).map_err(ApiError::from)? {
-        Some((name, url, steps, cnt)) => {
-            let parsed: Value =
+        Some((name, url, steps, cnt, profile)) => {
+            let mut parsed: Value =
                 serde_json::from_str(&steps).map_err(|e| ApiError::internal(e.to_string()))?;
+            // Same defense-in-depth as MCP: secret steps never return a
+            // literal, even from a legacy/imported runbook row.
+            lightbrowse_cdp::redact_secret_steps(&mut parsed);
             Ok(
-                Json(json!({ "name": name, "url": url, "success_count": cnt, "steps": parsed }))
+                Json(json!({ "name": name, "url": url, "success_count": cnt, "profile": profile, "steps": parsed }))
                     .into_response(),
             )
         }
@@ -798,11 +841,17 @@ async fn runbook_run(
     State(state): State<AppState>,
     Json(body): Json<RunbookRunBody>,
 ) -> Result<Response, ApiError> {
-    let (_, url, steps_json, _) = state
+    let (_, url, steps_json, _, bound_profile) = state
         .memory
         .get_runbook(&body.name)
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::bad_request(format!("runbook '{}' not found", body.name)))?;
+    // Profile binding: refuse before step 1 under the wrong identity.
+    lightbrowse_core::profiles::ensure_binding(
+        bound_profile.as_deref(),
+        state.config.profile_name.as_deref(),
+    )
+    .map_err(ApiError::bad_request)?;
     let steps: Vec<lightbrowse_cdp::RunbookStep> =
         serde_json::from_str(&steps_json).map_err(|e| ApiError::internal(e.to_string()))?;
     let cdp = require_cdp(&state)?;
@@ -951,7 +1000,12 @@ async fn login_action(
                     let rb_name = format!("login-{name}");
                     if state
                         .memory
-                        .save_runbook(&rb_name, url, &steps_json)
+                        .save_runbook(
+                            &rb_name,
+                            url,
+                            &steps_json,
+                            state.config.profile_name.as_deref(),
+                        )
                         .is_ok()
                     {
                         runbook_saved = json!(rb_name);

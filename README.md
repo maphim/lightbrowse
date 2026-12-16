@@ -102,6 +102,17 @@ measured, not promised:
   requests a SPA makes (API discovery, auth-flow analysis)
 - 🧲 **Attach to your real browser** — `--cdp-url` reuses a logged-in Chrome
   via DevTools instead of a fresh temp profile
+- 🪪 **Named profiles** — `profile create|list|health` + `--profile-name`:
+  confine agents to a designated low-value profile by name; unknown names
+  are a hard error (never a silent temp-profile fallback), and runbooks
+  bind to the profile they were recorded under
+- 🧾 **Operation audit** — opt-in append-only JSONL of actions
+  (navigate/click/type/press/submit/click_at/evaluate/wait_for) with
+  timestamps; typed text is logged as length only, exported via
+  `audit export`
+- ⏱️ **Explicit step-sync** — `wait_for` polls selector/text/URL/JS
+  conditions with a hard timeout instead of blind sleeps; timeouts report
+  `ok:false`, never a false pass
 - 📜 **Self-documenting REST API** — `/docs` + `/openapi.json`
 - 🧩 **Pluggable backends** — trait-based; CDP (real Chrome) and webview
   (GUI + screenshots) are on the roadmap
@@ -158,6 +169,7 @@ Available tools:
 | `ask(url, question, engine?)` | intent-aware: fetch/cache + scored relevant blocks (clipped) |
 | `research(topic, urls[])` | multi-page: relevant blocks aggregated per page |
 | `click(selector)` / `type(selector, text)` / `submit(selector)` / `press(key)` | real input events on the active CDP tab |
+| `wait_for(selector?/text?/url_contains?/expression?, timeout_ms?, poll_ms?)` | step-sync: poll until every given condition holds or timeout (default 10s, max 60s); timeout returns `ok:false` |
 | `screenshot(path?, full_page?)` | capture the active tab as PNG |
 | `evaluate(expression)` | run JS on the active tab |
 | `page/current` | read the active CDP tab after actions |
@@ -298,6 +310,61 @@ with CAPTCHA — that's an arms race. For 2FA (TOTP/SMS) the agent should stop
 and ask the human; lightbrowse won't (and shouldn't) bypass that. Brokerages
 in VN are generally much lighter than Google.
 
+## Named profiles — confine agents by name
+
+`--profile <path>` is a raw directory for scripts. For agents, use a
+**registered name** so they can never be pointed at the owner's main
+browser profile by accident:
+
+```bash
+lightbrowse profile create agent1     # once, by the owner (0700 dir)
+lightbrowse profile list
+lightbrowse profile health agent1     # metadata only — no browser spawned
+
+lightbrowse serve --profile-name agent1   # or $LIGHTBROWSE_PROFILE_NAME
+```
+
+- Registry: `~/.config/lightbrowse/profiles/profiles.json` (0600);
+  profile dirs under `~/.config/lightbrowse/profiles/<name>` (0700).
+  Override both with `$LIGHTBROWSE_PROFILES_DIR`.
+- Names match `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`. An unknown name is a hard
+  error at launch — it never falls back to a temp profile (a typo must not
+  silently lose a login and start fresh).
+- `--profile` and `--profile-name` together (any flag/env mix) = error.
+- `health` reports existence, size, whether a Cookies store exists, and
+  the SingletonLock — it does **not** claim any login is alive (that probe
+  needs a browser and a per-profile check URL; deliberately not in v1).
+- **Runbook binding:** `runbook/save` records the launching profile;
+  `runbook/run` under a different (or no) profile is refused before step 1.
+  Legacy unbound runbooks replay anywhere. Governance note: designated
+  low-value agent profiles only — reuse owner-established sessions
+  (`--cdp-url` / a profile the owner logged into by hand); agents should
+  never handle passwords.
+
+## Operation audit — action evidence, not just reading memory
+
+Browsing memory records what was *read*. With an audit sink enabled, every
+*action* also lands in an append-only JSONL log:
+
+```bash
+lightbrowse serve --profile-name agent1 --audit-log ~/.cache/lightbrowse/audit.jsonl
+lightbrowse audit export --format json --action type        # or --session/--since/--limit
+lightbrowse audit export --format jsonl > actions.jsonl
+```
+
+- One line per action — `navigate`, `click`, `click_at`, `type`, `press`,
+  `submit`, `evaluate`, `wait_for` — with `seq`, `ts_ms`, `session`,
+  `profile`, query-stripped `url`, `selector`, `ok`, `duration_ms`.
+- **Typed text is never stored** — only `text_len` and a `secret` flag, so
+  passwords and PII typed into forms cannot leak into the log. (The
+  replay trail is separate and keeps its existing redaction.)
+- Opt-in (`--audit-log` / `$LIGHTBROWSE_AUDIT_LOG`), off by default.
+  Past 10 MB the file rotates to `<path>.1` (one generation kept).
+  Audit write failures are logged and dropped — they never fail the action.
+- Known v1 limits: composite `login`/`fill_form` steps are covered through
+  their inner click/type/press lines (no synthetic summary event yet), and
+  export is CLI-only (no MCP/HTTP read yet).
+
 ## Runbooks — stop re-discovering selectors
 
 The first time an agent does something fiddly (logging in, filling a form),
@@ -331,6 +398,39 @@ runbook/run {"name": "login-example"}
 Steps carry **selector fallbacks** (`#id`, `[name=...]`, `[placeholder=...]`,
 `[aria-label=...]`) so replays survive small DOM changes. Runbooks live in
 the same SQLite store as browsing memory.
+
+### Step-sync with `wait_for` (no more blind sleeps)
+
+The legacy `wait {ms}` runbook step sleeps blindly. New recordings use
+`wait_for` instead — poll a real condition with an explicit deadline:
+
+```
+wait_for {"selector": "#result", "timeout_ms": 10000}        # MCP
+POST /v1/wait_for {"text": "Done", "timeout_ms": 5000}        # HTTP
+```
+
+- Conditions (AND): `selector` = visible match in any frame, `text` =
+  `body.innerText` contains, `url_contains` = `location.href` contains,
+  `expression` = JS truthy. Polls every `poll_ms` (default 100, clamp
+  50–2000); first check is immediate.
+- Timeout is a normal `{ok:false, found:false, waited_ms, polls}` answer —
+  in live sessions and in runbook replay (step fails, run continues).
+  It never reports `ok:true` on timeout.
+- Every `wait_for` call records a trail step, so `runbook/save` replays
+  the sync point in the same place. Legacy `wait {ms}` steps still replay.
+- Not yet: network-idle waiting (no trustworthy in-flight counter yet —
+  a wrong network-idle is worse than none, see ROADMAP).
+
+### Video recording — deliberately not shipped
+
+Silent MP4 capture of a tab (as in some agent browsers) is **PARKED**, not
+half-built here: screencast frames are 6–30 MB/min of loose JPEGs without
+an encoder, bundling one would triple the one-small-binary promise, and
+video records on-screen secrets (typed passwords, 2FA codes) by design.
+Stillframes (`screenshot`, `visual_snapshot`) cover review today. Revive
+gates are recorded in ROADMAP.md — a frames-only spike must prove
+≤15 MB/min at 5 fps/720p, ≤100 MB extra RAM, ≤10% slowdown, single-tab
+opt-in, and a clean delete path before it earns a second look.
 
 ## Credential vault 🔐
 
@@ -426,6 +526,9 @@ RAM" are opposing goals — so you only pay for what you need:
 | `LIGHTBROWSE_UA` | auto | User-Agent override. CDP engine derives a version-matched UA from the Chrome binary by default; set this to force a custom UA for both engines |
 | `CHROME_PATH` | auto-detect | Chrome/Chromium binary |
 | `--cdp-url <url>` / `LIGHTBROWSE_CDP_URL` | unset | attach to an existing Chrome DevTools endpoint (`http://host:port` or `ws://.../devtools/browser/...`) — reuse the user's logged-in browser; never closes it |
+| `--profile-name <name>` / `LIGHTBROWSE_PROFILE_NAME` | unset | registered profile by name (see Named profiles); mutually exclusive with `--profile` |
+| `LIGHTBROWSE_PROFILES_DIR` | `~/.config/lightbrowse/profiles` | profiles root + `profiles.json` registry |
+| `--audit-log <path>` / `LIGHTBROWSE_AUDIT_LOG` | unset (off) | append-only operation-audit JSONL (10 MB rotation to `<path>.1`) |
 | `--download-dir <dir>` / `LIGHTBROWSE_DOWNLOAD_DIR` | `~/Downloads` | where programmatic downloads land (`download` tool / `Browser.setDownloadBehavior`) |
 | `--preload <file>` / `LIGHTBROWSE_PRELOAD` | unset | JS file injected into every page before app scripts (fetch/XHR hooks, network spies) |
 | `LIGHTBROWSE_VAULT_DIR` | `~/.config/lightbrowse` | vault directory (`vault.enc` + `vault.key`) |
@@ -527,7 +630,11 @@ Single source of truth: **[ROADMAP.md](ROADMAP.md)** (kept in sync with code).
 Highlights:
 - ✅ done — fetch/CDP engines, auto-fallback, actions, runbooks, stealth +
   profiles, memory, research, screenshots, self-healing, RAM telemetry,
-  **proxy/SOCKS** (http/https/socks5/socks5h, runtime-switchable)
+  **proxy/SOCKS** (http/https/socks5/socks5h, runtime-switchable),
+  **named profiles** (`profile create|list|health`, runbook binding),
+  **operation audit** (`--audit-log` + `audit export`), **`wait_for`
+  step-sync**, reproducible benchmarks ([docs/benchmarks.md](docs/benchmarks.md))
+- 🅿️ parked — silent MP4 tab recording (see ROADMAP revive gates)
 - 🔭 next — resource manager, Servo tier (blocked on
   upstream dependency chain — see [issue #7](https://github.com/maphim/lightbrowse/issues/7))
 

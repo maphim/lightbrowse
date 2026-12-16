@@ -55,6 +55,14 @@ pub struct Config {
     /// (i.e. logins) survive restarts. When `None`, a fresh temp profile is
     /// used per Chromium instance (stateless).
     pub profile_dir: Option<std::path::PathBuf>,
+    /// Name of the registered profile `profile_dir` was resolved from
+    /// (`--profile-name`), when applicable. Used to bind runbooks to the
+    /// profile they were recorded under.
+    pub profile_name: Option<String>,
+    /// Append-only operation-audit JSONL file (`--audit-log`). `None`
+    /// disables auditing (the default — auditing is opt-in because the log
+    /// records which pages/selectors an agent acted on).
+    pub audit_log: Option<std::path::PathBuf>,
     /// Extra wait after the load event, for lazy-JS pages (milliseconds).
     pub js_wait_ms: u64,
     /// Attach to an EXISTING Chrome/Chromium DevTools endpoint instead of
@@ -86,6 +94,8 @@ impl Default for Config {
             chrome_path: None,
             proxy: None,
             profile_dir: None,
+            profile_name: None,
+            audit_log: None,
             js_wait_ms: 800,
             cdp_url: None,
             download_dir: None,
