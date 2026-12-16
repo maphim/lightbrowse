@@ -4,12 +4,19 @@ All notable changes to lightbrowse are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.7.0] — 2026-12-16
 
 Session-management wave (benchmarked against headed-profile agent-browser
-workflows; scope cut by measured gates — see ROADMAP for the parked items).
+workflows; scope cut by measured gates — see ROADMAP for the parked items),
+plus managed third-party CDP servers from the obscura-engine line.
 
 ### Added
+
+- **Managed CDP servers** — `--cdp-binary <bin>` / `$LIGHTBROWSE_CDP_BINARY`:
+  when `--cdp-url` is unreachable, spawn `<bin> serve` on loopback
+  (`--stealth` added for obscura), wait for its DevTools endpoint, and
+  attach as an owned child killed on idle/shutdown. Zero manual server
+  setup for `--cdp-binary obscura --cdp-url http://127.0.0.1:9333`.
 
 - **Named profiles** — `lightbrowse profile create|list|health` backed by a
   registry at `~/.config/lightbrowse/profiles/profiles.json` (0600; profile
@@ -56,6 +63,8 @@ workflows; scope cut by measured gates — see ROADMAP for the parked items).
 
 - Silent MP4 tab recording — PARKED with numeric revive gates (ROADMAP).
   No encoder is bundled; the ~10 MB single-binary promise stands.
+
+[0.7.0]: https://github.com/maphim/lightbrowse/compare/v0.6.1...v0.7.0
 
 ## [0.6.1] — 2026-09-13
 
