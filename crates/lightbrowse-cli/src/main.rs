@@ -62,6 +62,13 @@ struct Cli {
     /// Also settable via LIGHTBROWSE_CDP_URL.
     #[arg(long, global = true)]
     cdp_url: Option<String>,
+    /// CDP server binary to MANAGE when --cdp-url is unreachable: spawned as
+    /// `<bin> serve --host 127.0.0.1 --port <port>` (obscura also gets
+    /// --stealth) and killed on idle like our own Chrome. Lets
+    /// `--cdp-binary obscura` work with zero manual server setup.
+    /// Also settable via LIGHTBROWSE_CDP_BINARY.
+    #[arg(long, global = true)]
+    cdp_binary: Option<String>,
     /// Directory for browser downloads (programmatic `download` tool).
     /// Also settable via LIGHTBROWSE_DOWNLOAD_DIR. Default: ~/Downloads.
     #[arg(long, global = true)]
@@ -328,6 +335,13 @@ async fn main() -> lightbrowse_core::Result<()> {
     // of spawning our own headless instance.
     config.cdp_url = cli.cdp_url.clone().or_else(|| {
         std::env::var("LIGHTBROWSE_CDP_URL")
+            .ok()
+            .filter(|s| !s.is_empty())
+    });
+    // Managed CDP server binary (obscura serve, ...) for when --cdp-url is
+    // unreachable — spawned + idle-killed by us, unlike plain attach.
+    config.cdp_binary = cli.cdp_binary.clone().or_else(|| {
+        std::env::var("LIGHTBROWSE_CDP_BINARY")
             .ok()
             .filter(|s| !s.is_empty())
     });
