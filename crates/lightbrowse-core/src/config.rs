@@ -70,6 +70,13 @@ pub struct Config {
     /// started with `--remote-debugging-port`, already logged in. Accepts
     /// `http://host:port` or `ws://.../devtools/browser/...`.
     pub cdp_url: Option<String>,
+    /// CDP server binary to MANAGE when `cdp_url` is unreachable: spawned as
+    /// `<bin> serve --host 127.0.0.1 --port <port>` (obscura also gets
+    /// `--stealth`) and killed on idle like our own Chrome — unlike plain
+    /// attach mode, where the external browser is never ours to close.
+    /// Enables `--cdp-binary obscura --cdp-url http://127.0.0.1:9333` with
+    /// zero manual server setup. Env: LIGHTBROWSE_CDP_BINARY.
+    pub cdp_binary: Option<String>,
     /// Directory for browser downloads (programmatic `download` tool and
     /// `Browser.setDownloadBehavior`). Default: the system Downloads dir.
     pub download_dir: Option<std::path::PathBuf>,
@@ -98,6 +105,7 @@ impl Default for Config {
             audit_log: None,
             js_wait_ms: 800,
             cdp_url: None,
+            cdp_binary: None,
             download_dir: None,
             preload_script: None,
             stealth: true,

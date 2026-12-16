@@ -1045,7 +1045,21 @@ impl CdpBackend {
                 let mut spawned = match &self.config.cdp_url {
                     Some(endpoint) => {
                         tracing::info!("cdp: attaching to existing Chrome at {endpoint}");
-                        CdpBrowser::attach(endpoint).await
+                        match CdpBrowser::attach(endpoint).await {
+                            Ok(b) => Ok(b),
+                            // Endpoint unreachable — if a managed CDP server
+                            // binary is configured, spawn one and attach to it
+                            // (the process becomes OURS: idle-killed).
+                            Err(e) => match &self.config.cdp_binary {
+                                Some(bin) => {
+                                    tracing::info!(
+                                        "cdp: {endpoint} unreachable ({e}) — spawning managed '{bin}'"
+                                    );
+                                    CdpBrowser::spawn_managed_cdp(bin, endpoint, &cfg).await
+                                }
+                                None => Err(e),
+                            },
+                        }
                     }
                     None => CdpBrowser::spawn(&cfg, self.shutdown.clone()).await,
                 };
@@ -2847,6 +2861,68 @@ impl CdpBrowser {
         })
     }
 
+    /// Spawn a third-party CDP server binary (obscura serve, ...) when the
+    /// configured `--cdp-url` endpoint is unreachable, wait for its DevTools
+    /// HTTP endpoint, and attach. The child process is OURS: idle suspension
+    /// and shutdown kill it (unlike plain attach mode, where the external
+    /// browser is never ours to close). Lets `--cdp-binary obscura
+    /// --cdp-url http://127.0.0.1:9333` work with zero manual server setup.
+    async fn spawn_managed_cdp(bin: &str, endpoint: &str, _config: &Config) -> Result<Self> {
+        // Reuse the endpoint's port when it points at localhost; remote or
+        // ws:// endpoints cannot be spawned onto — pick a free local port.
+        let (host, port) = match parse_local_endpoint(endpoint) {
+            Some((h, p)) => (h, p),
+            None => ("127.0.0.1".to_string(), pick_free_port().await?),
+        };
+        let mut cmd = Command::new(bin);
+        cmd.args(["serve", "--host", &host, "--port", &port.to_string()]);
+        // obscura's fingerprint-masking mode. Gated on the binary name so a
+        // generic CDP server without that flag isn't broken by it.
+        let bin_name = bin.rsplit('/').next().unwrap_or(bin);
+        if bin_name.contains("obscura") {
+            cmd.arg("--stealth");
+        }
+        let mut child = cmd
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| {
+                Error::NotInitialized(format!(
+                    "cdp: cannot spawn managed '{bin}' (set --cdp-binary <path>): {e}"
+                ))
+            })?;
+        // Wait for /json/version to come up (cold start is fast, but the very
+        // first run may do binary checks). Abort as soon as the child exits.
+        let http = reqwest::Client::new();
+        let base = format!("http://{host}:{port}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                return Err(Error::NotInitialized(format!(
+                    "cdp: managed '{bin}' serve did not come up on {base} in 20s"
+                )));
+            }
+            if let Ok(resp) = http.get(format!("{base}/json/version")).send().await {
+                if resp.status().is_success() {
+                    break;
+                }
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(Error::NotInitialized(format!(
+                    "cdp: managed '{bin}' serve exited early ({status}) — check the binary's flags"
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        let local = format!("http://{host}:{port}");
+        let mut browser = CdpBrowser::attach(&local).await?;
+        browser.child = Some(child);
+        browser.attached = false;
+        tracing::info!("cdp: spawned managed '{bin}' on {base} (killed on idle/shutdown)");
+        Ok(browser)
+    }
+
     /// Attach to an EXISTING Chrome/Chromium DevTools endpoint instead of
     /// spawning our own headless instance. The user's browser may already
     /// have logins (cookies/localStorage) — reusing it skips every SSO flow.
@@ -3184,6 +3260,25 @@ fn detect_chrome() -> Option<String> {
         }
     }
     None
+}
+
+/// Extract `(host, port)` from an http endpoint that points at localhost —
+/// spawning a managed CDP server onto a remote host makes no sense.
+/// `http://127.0.0.1:9333` -> ("127.0.0.1", 9333); anything else -> None.
+fn parse_local_endpoint(endpoint: &str) -> Option<(String, u16)> {
+    let rest = endpoint
+        .strip_prefix("http://")
+        .or_else(|| endpoint.strip_prefix("https://"))
+        .unwrap_or(endpoint)
+        .trim_end_matches('/')
+        .trim_end_matches("/devtools/browser")
+        .trim_end_matches("/devtools/page");
+    let (host_part, port_part) = rest.split_once(':')?;
+    let port = port_part.parse::<u16>().ok()?;
+    match host_part {
+        "127.0.0.1" | "localhost" | "::1" | "[::1]" => Some(("127.0.0.1".to_string(), port)),
+        _ => None,
+    }
 }
 
 async fn pick_free_port() -> Result<u16> {
@@ -4749,6 +4844,28 @@ pub async fn run_runbook(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_local_endpoint_cases() {
+        assert_eq!(
+            parse_local_endpoint("http://127.0.0.1:9333"),
+            Some(("127.0.0.1".into(), 9333))
+        );
+        assert_eq!(
+            parse_local_endpoint("http://localhost:9222"),
+            Some(("127.0.0.1".into(), 9222))
+        );
+        // ws + path suffixes: still resolvable to a local port.
+        assert_eq!(
+            parse_local_endpoint("http://127.0.0.1:9333/devtools/browser"),
+            Some(("127.0.0.1".into(), 9333))
+        );
+        // Remote host: never spawn onto it.
+        assert_eq!(parse_local_endpoint("http://10.0.0.5:9222"), None);
+        assert_eq!(parse_local_endpoint("ws://127.0.0.1:9222"), None);
+        // No port: not spawnable.
+        assert_eq!(parse_local_endpoint("http://127.0.0.1"), None);
+    }
 
     #[test]
     fn urlenc() {
