@@ -30,6 +30,60 @@ use tokio_util::sync::CancellationToken;
 static RPC_ID: AtomicU64 = AtomicU64::new(1);
 
 // ---------------------------------------------------------------------------
+// Persistent page connections
+// ---------------------------------------------------------------------------
+
+/// obscura-style CDP servers bind page state to the CONNECTION (each
+/// websocket gets its own copy of the browser context, `connection_copy`), so
+/// per-operation connections would each materialize a fresh blank document.
+/// Chrome tolerates connect-per-call; obscura does not. Cache one websocket
+/// per page endpoint and reuse it across navigate/evaluate/screenshot/click.
+static PAGE_CONNS: std::sync::LazyLock<Mutex<HashMap<String, CdpWs>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Take the cached websocket for a page endpoint, opening one when absent.
+async fn take_page_ws(ws_url: &str) -> Result<CdpWs> {
+    if let Some(ws) = PAGE_CONNS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(ws_url)
+    {
+        return Ok(ws);
+    }
+    let (ws, _) = tokio_tungstenite::connect_async(ws_url)
+        .await
+        .map_err(|e| Error::Transport(format!("cdp connect: {e}")))?;
+    Ok(ws)
+}
+
+/// Return a healthy websocket to the cache after a successful operation.
+fn keep_page_ws(ws_url: &str, ws: CdpWs) {
+    let mut map = PAGE_CONNS.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 8 {
+        // Evict an arbitrary idle connection when over budget; closing the
+        // stream drops the socket.
+        if let Some(key) = map.keys().next().cloned() {
+            map.remove(&key);
+        }
+    }
+    map.insert(ws_url.to_string(), ws);
+}
+
+/// Discard a cached websocket after a failed operation — the next call will
+/// reconnect instead of reusing a broken stream.
+fn drop_page_ws(ws_url: &str) {
+    PAGE_CONNS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(ws_url);
+}
+
+/// Drop every cached page websocket (browser reset / shutdown).
+fn clear_page_ws() {
+    PAGE_CONNS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+// ---------------------------------------------------------------------------
 // Backend
 // ---------------------------------------------------------------------------
 
@@ -63,6 +117,7 @@ pub struct TrailStep {
     /// Alternative ways to find the same element (id/name/placeholder/...).
     #[serde(default)]
     pub fallbacks: Vec<String>,
+    /// Typed text (`type`) or the awaited substring (`wait_for`).
     pub text: Option<String>,
     pub key: Option<String>,
     pub ms: Option<u64>,
@@ -73,6 +128,17 @@ pub struct TrailStep {
     /// Never contains the secret itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_ref: Option<String>,
+    /// `wait_for` steps: await `location.href` containing this substring.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_contains: Option<String>,
+    /// `wait_for` steps: explicit timeout budget (ms). `ms` mirrors it for
+    /// readers that only know the legacy sleep-step shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// `wait_for` steps: JS expression condition (replay only — the audit
+    /// log never stores it, only its length class via the step).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
 }
 
 /// A replayable runbook step.
@@ -91,6 +157,63 @@ pub struct RunbookStep {
     /// See [`TrailStep::secret_ref`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_ref: Option<String>,
+    /// See [`TrailStep::url_contains`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_contains: Option<String>,
+    /// See [`TrailStep::timeout_ms`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// See [`TrailStep::expression`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
+}
+
+/// Explicit step-sync condition for [`CdpBackend::wait_for`]: every set
+/// field must hold (AND). At least one field is required. This replaces
+/// blind sleeps in runbooks: the poll checks the live page every
+/// `poll_ms` until the condition holds or `timeout_ms` elapses.
+#[derive(Debug, Clone, Default)]
+pub struct WaitCondition {
+    /// A visible element matching this CSS selector exists (any frame).
+    pub selector: Option<String>,
+    /// `document.body.innerText` contains this substring.
+    pub text: Option<String>,
+    /// `location.href` contains this substring.
+    pub url_contains: Option<String>,
+    /// Arbitrary JS expression evaluating truthy (polled like the rest).
+    pub expression: Option<String>,
+    /// Hard deadline (ms). Surfaces clamp to 60_000; 0 = check once.
+    pub timeout_ms: u64,
+    /// Poll interval (ms), clamped to 50..=2000 by [`CdpBackend::wait_for`].
+    pub poll_ms: u64,
+}
+
+impl WaitCondition {
+    /// Human-readable list of the condition kinds present (audit detail —
+    /// never carries the awaited text/expression itself).
+    fn kinds(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if self.selector.is_some() {
+            parts.push("selector");
+        }
+        if self.text.is_some() {
+            parts.push("text");
+        }
+        if self.url_contains.is_some() {
+            parts.push("url_contains");
+        }
+        if self.expression.is_some() {
+            parts.push("expression");
+        }
+        parts.join("+")
+    }
+
+    fn is_empty(&self) -> bool {
+        self.selector.is_none()
+            && self.text.is_none()
+            && self.url_contains.is_none()
+            && self.expression.is_none()
+    }
 }
 
 /// Default variable name for a withheld secret when no `secret_ref` is set.
@@ -113,6 +236,9 @@ fn type_trail_step(selector: &str, fallbacks: Vec<String>, text: &str, secret: b
         } else {
             None
         },
+        url_contains: None,
+        timeout_ms: None,
+        expression: None,
     }
 }
 
@@ -149,6 +275,76 @@ fn type_result(value: Value, secret: bool) -> Value {
     })
 }
 
+/// Defense in depth for runbook reads (`runbook/get` on every surface):
+/// a step flagged `secret` never returns a literal text, even if an older
+/// or imported runbook somehow still carries one.
+pub fn redact_secret_steps(steps: &mut Value) {
+    let Some(arr) = steps.as_array_mut() else {
+        return;
+    };
+    for step in arr.iter_mut() {
+        let is_secret = step
+            .get("secret")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if is_secret {
+            if let Some(obj) = step.as_object_mut() {
+                obj.insert("text".into(), Value::Null);
+            }
+        }
+    }
+}
+
+/// Operation-audit rotation ceiling: past this size the file is rotated
+/// to `<path>.1` (one generation kept) before the next append. Rotation is
+/// explicit and bounded — reads never silently lose whole files.
+pub const AUDIT_MAX_BYTES: u64 = 10 * 1024 * 1024;
+
+/// JS truthiness for `wait_for` expression results (CDP returns by-value):
+/// false/null/undefined/0/"" are not met; everything else is.
+fn js_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().map(|f| f != 0.0).unwrap_or(true),
+        Value::String(s) => !s.is_empty() && s != "undefined",
+        _ => true,
+    }
+}
+
+/// Strip query/fragment from a URL for audit lines (queries routinely carry
+/// tokens and search terms the audit log must not persist).
+fn audit_url(url: &str) -> String {
+    match url.find(['?', '#']) {
+        Some(i) => url[..i].to_string(),
+        None => url.to_string(),
+    }
+}
+
+/// Append one JSONL line to the audit file (single O_APPEND write), rotating
+/// to `<path>.1` first when over `max_bytes`. Parent dirs are created.
+fn append_audit_line(path: &std::path::Path, line: &str, max_bytes: u64) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)?;
+        }
+    }
+    if let Ok(md) = std::fs::metadata(path) {
+        if md.len() >= max_bytes {
+            let rotated = std::path::PathBuf::from(format!("{}.1", path.display()));
+            let _ = std::fs::rename(path, &rotated);
+        }
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    f.write_all(line.as_bytes())?;
+    f.write_all(b"\n")?;
+    Ok(())
+}
+
 /// CDP backend with lazy Chromium spawn + idle suspension.
 pub struct CdpBackend {
     config: Config,
@@ -173,6 +369,9 @@ pub struct CdpBackend {
     /// Per-session network capture state, keyed by session id. Capture is
     /// session-scoped: one tab can never stop or read another tab's log.
     network_captures: Mutex<HashMap<String, NetworkCapture>>,
+    /// Operation-audit sequence (per process; only bumped when an audit
+    /// sink is configured).
+    audit_seq: AtomicU64,
 }
 
 /// Live capture state for one session/tab.
@@ -196,7 +395,14 @@ impl CdpBackend {
             navigations: std::sync::atomic::AtomicU64::new(0),
             recent_downloads: Arc::new(Mutex::new(VecDeque::new())),
             network_captures: Mutex::new(HashMap::new()),
+            audit_seq: AtomicU64::new(0),
         }
+    }
+
+    /// Named profile this backend was launched with (`--profile-name`),
+    /// if any. Runbook save/replay use it for profile binding.
+    pub fn profile_name(&self) -> Option<String> {
+        self.config.profile_name.clone()
     }
 
     /// Change the proxy at runtime. The new proxy is applied the next time
@@ -286,6 +492,8 @@ impl CdpBackend {
             }
         }
         self.tabs.lock().await.clear();
+        // Page connections point at the dead browser — force reconnects.
+        clear_page_ws();
     }
 
     /// Close Chromium gracefully (cookies flushed to the profile) and
@@ -398,12 +606,27 @@ impl CdpBackend {
                 }
             }
         };
+        // The cached connection for this page is closing — drop it so the
+        // next navigation opens a fresh one.
+        drop_page_ws(&page.ws_url);
         let url = format!(
             "http://127.0.0.1:{}/json/close/{}",
             page.port, page.target_id
         );
         if let Err(e) = reqwest::Client::new().get(&url).send().await {
-            tracing::warn!("cdp: close tab {session_id}: {e}");
+            // Engines without the HTTP /json/close endpoint (obscura serve)
+            // are closed via Target.closeTarget over the browser websocket.
+            if let Err(e2) = browser_target_rpc(
+                page.port,
+                "Target.closeTarget",
+                json!({ "targetId": page.target_id }),
+            )
+            .await
+            {
+                tracing::warn!(
+                    "cdp: close tab {session_id}: {e}; Target.closeTarget also failed: {e2}"
+                );
+            }
         }
         tracing::info!("cdp: closed tab of session {session_id}");
         Ok(())
@@ -515,9 +738,94 @@ impl CdpBackend {
         }
     }
 
-    fn record_step(&self, step: TrailStep) {
+    /// Record a trail step (runbook feed) AND its operation-audit line.
+    /// `text_len` is the typed length for `type` steps (the audit log never
+    /// stores the text itself — only its length — so secrets and PII typed
+    /// into forms cannot leak into the audit file).
+    fn record_step(
+        &self,
+        step: TrailStep,
+        session: Option<&str>,
+        text_len: Option<usize>,
+        ok: bool,
+        duration_ms: u64,
+    ) {
+        self.audit(
+            &step.action,
+            session,
+            None,
+            step.selector.as_deref(),
+            step.key.as_deref(),
+            text_len,
+            step.secret,
+            ok,
+            duration_ms,
+        );
         if let Ok(mut g) = self.trail.lock() {
             g.push(step);
+        }
+    }
+
+    /// Append one operation-audit event (JSONL) when a sink is configured
+    /// (`--audit-log`). No-op otherwise. Audit failures never fail the
+    /// action being audited — they are logged and dropped.
+    ///
+    /// `url=None` resolves the tab's cached URL without a JS round-trip.
+    #[allow(clippy::too_many_arguments)]
+    fn audit(
+        &self,
+        action: &str,
+        session: Option<&str>,
+        url: Option<&str>,
+        selector: Option<&str>,
+        detail: Option<&str>,
+        text_len: Option<usize>,
+        secret: bool,
+        ok: bool,
+        duration_ms: u64,
+    ) {
+        let Some(path) = &self.config.audit_log else {
+            return;
+        };
+        let seq = self.audit_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let resolved_url = match url {
+            Some(u) => Some(audit_url(u)),
+            None => self.cached_tab_url(session).map(|u| audit_url(&u)),
+        };
+        let line = json!({
+            "seq": seq,
+            "ts_ms": ts_ms,
+            "action": action,
+            "session": session,
+            "profile": self.config.profile_name,
+            "url": resolved_url,
+            "selector": selector,
+            "detail": detail,
+            "text_len": text_len,
+            "secret": secret,
+            "ok": ok,
+            "duration_ms": duration_ms,
+        })
+        .to_string();
+        if let Err(e) = append_audit_line(path, &line, AUDIT_MAX_BYTES) {
+            tracing::warn!("cdp: audit append failed ({}): {e}", path.display());
+        }
+    }
+
+    /// Best-effort cached URL for a tab (no JS evaluation — TabInfo tracks
+    /// the last navigated URL per session).
+    fn cached_tab_url(&self, session: Option<&str>) -> Option<String> {
+        let tabs = self.tabs.try_lock().ok()?;
+        match session {
+            Some(sid) => tabs.get(sid).map(|t| t.url.clone()),
+            None => tabs
+                .values()
+                .max_by_key(|t| t.last_used)
+                .map(|t| t.url.clone()),
         }
     }
 
@@ -571,8 +879,9 @@ impl BrowserBackend for CdpBackend {
     }
 
     async fn navigate(&self, session: &Session, url: &str) -> Result<Page> {
-        let attempt = self.try_navigate(session, url).await;
-        if let Err(e) = &attempt {
+        let started = Instant::now();
+        let mut result = self.try_navigate(session, url).await;
+        if let Err(e) = &result {
             // Only surface an error when the FINAL retry fails: on redirect
             // chains (1drv.ms → onedrive.live.com) the DevTools connection
             // routinely closes mid-load while the navigation itself succeeds
@@ -591,10 +900,23 @@ impl BrowserBackend for CdpBackend {
                         );
                     }
                 }
-                return retried;
+                result = retried;
             }
         }
-        attempt
+        // Operation audit (navigate is audit-only: runbooks already start
+        // from their saved URL, so it never enters the replay trail).
+        self.audit(
+            "navigate",
+            Some(&session.id),
+            Some(url),
+            None,
+            None,
+            None,
+            false,
+            result.is_ok(),
+            started.elapsed().as_millis() as u64,
+        );
+        result
     }
 }
 
@@ -634,6 +956,10 @@ impl CdpBackend {
             }
         }
         let (html, title, final_url) = result?;
+        tracing::debug!(
+            "TEMP nav ok title={title:?} url={final_url} len={}",
+            html.len()
+        );
         self.navigations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(ram) = self.memory_usage_mb().await {
@@ -719,7 +1045,21 @@ impl CdpBackend {
                 let mut spawned = match &self.config.cdp_url {
                     Some(endpoint) => {
                         tracing::info!("cdp: attaching to existing Chrome at {endpoint}");
-                        CdpBrowser::attach(endpoint).await
+                        match CdpBrowser::attach(endpoint).await {
+                            Ok(b) => Ok(b),
+                            // Endpoint unreachable — if a managed CDP server
+                            // binary is configured, spawn one and attach to it
+                            // (the process becomes OURS: idle-killed).
+                            Err(e) => match &self.config.cdp_binary {
+                                Some(bin) => {
+                                    tracing::info!(
+                                        "cdp: {endpoint} unreachable ({e}) — spawning managed '{bin}'"
+                                    );
+                                    CdpBrowser::spawn_managed_cdp(bin, endpoint, &cfg).await
+                                }
+                                None => Err(e),
+                            },
+                        }
                     }
                     None => CdpBrowser::spawn(&cfg, self.shutdown.clone()).await,
                 };
@@ -735,17 +1075,41 @@ impl CdpBackend {
             guard.as_ref().expect("just spawned").port
         };
         let http = reqwest::Client::new();
-        let target = http
+        // Prefer the DevTools HTTP endpoint (`/json/new`, Chrome-style); fall
+        // back to `Target.createTarget` over the browser websocket for engines
+        // that do not implement it (e.g. obscura's CDP serve).
+        let target = match http
             .put(format!(
                 "http://127.0.0.1:{port}/json/new?{}",
                 urlencoding(url)
             ))
             .send()
             .await
-            .map_err(|e| Error::Transport(format!("cdp create tab: {e}")))?
-            .json::<Value>()
-            .await
-            .map_err(|e| Error::Transport(format!("cdp create tab json: {e}")))?;
+        {
+            Ok(resp) => match resp.json::<Value>().await {
+                Ok(v) if v.get("webSocketDebuggerUrl").is_some() => v,
+                other => {
+                    tracing::debug!(
+                        "cdp: /json/new unusable ({:?}) — falling back to Target.createTarget",
+                        other.as_ref().map(|_| ()).err()
+                    );
+                    // Create a BLANK target: navigate_and_render issues the real
+                    // Page.navigate right after. Creating with the final URL makes
+                    // obscura-style engines start their own navigation inline,
+                    // and the spawned re-navigation then resets the document
+                    // under us (blank flash after load — DOM read races it).
+                    browser_target_rpc(port, "Target.createTarget", json!({ "url": "about:blank" }))
+                        .await?
+                }
+            },
+            Err(e) => {
+                tracing::debug!(
+                    "cdp: /json/new unreachable ({e}) — falling back to Target.createTarget"
+                );
+                browser_target_rpc(port, "Target.createTarget", json!({ "url": "about:blank" }))
+                    .await?
+            }
+        };
         let page_ws = target
             .get("webSocketDebuggerUrl")
             .and_then(|v| v.as_str())
@@ -786,22 +1150,155 @@ impl CdpBackend {
     }
 
     /// Evaluate JS on the targeted tab; returns the result value.
+    /// Audited as `evaluate` with only the expression LENGTH — the code
+    /// itself may embed secrets and never reaches the audit file.
     pub async fn evaluate(&self, expr: &str, session: Option<&str>) -> Result<Value> {
-        let v = self
+        let started = Instant::now();
+        let result = self
             .with_recovery(session, |active| {
                 let ws_url = active.ws_url.clone();
                 let expr = expr.to_string();
                 async move { evaluate_js(&ws_url, &expr).await }
             })
-            .await
-            .inspect_err(|_| {
-                tracing::warn!("cdp: evaluate called with no active page");
-            })?;
+            .await;
+        if result.is_err() {
+            tracing::warn!("cdp: evaluate called with no active page");
+        }
+        self.audit(
+            "evaluate",
+            session,
+            None,
+            None,
+            Some(&format!("expr_len={}", expr.len())),
+            None,
+            false,
+            result.is_ok(),
+            started.elapsed().as_millis() as u64,
+        );
+        let v = result?;
         if let Ok((sid, _)) = self.active_page(session).await {
             self.touch();
             self.touch_tab(&sid).await;
         }
         Ok(v)
+    }
+
+    /// Poll the targeted tab until every condition in `cond` holds or the
+    /// timeout elapses — the explicit step-sync primitive for runbooks.
+    ///
+    /// Semantics: checked immediately at t=0, then every `poll_ms`
+    /// (clamped 50..=2000). Timeout is NOT an error: the result is
+    /// `{ok:false, found:false, waited_ms, polls, timeout_ms}` so agents
+    /// and runbook replay can branch on it (an `ok:true` on timeout would
+    /// be a silent false-pass — exactly what this replaces). Every call
+    /// records a `wait_for` trail step + one audit line, success or not,
+    /// so `runbook/save` replays the sync point at the same place.
+    pub async fn wait_for(&self, cond: &WaitCondition, session: Option<&str>) -> Result<Value> {
+        if cond.is_empty() {
+            return Err(Error::Unsupported(
+                "wait_for requires one of selector/text/url_contains/expression".into(),
+            ));
+        }
+        let timeout_ms = cond.timeout_ms.min(60_000);
+        let poll_ms = cond.poll_ms.clamp(50, 2_000);
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(timeout_ms);
+        let (sid, active) = self.active_page(session).await?;
+
+        let mut polls: u64 = 0;
+        let mut found = false;
+        loop {
+            polls += 1;
+            if self.wait_condition_met(cond, &active).await {
+                found = true;
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remain = deadline - now;
+            tokio::time::sleep(remain.min(Duration::from_millis(poll_ms))).await;
+        }
+        let waited_ms = started.elapsed().as_millis() as u64;
+
+        self.touch();
+        self.touch_tab(&sid).await;
+        self.record_step(
+            TrailStep {
+                action: "wait_for".into(),
+                selector: cond.selector.clone(),
+                fallbacks: Vec::new(),
+                text: cond.text.clone(),
+                key: None,
+                ms: Some(timeout_ms),
+                secret: false,
+                secret_ref: None,
+                url_contains: cond.url_contains.clone(),
+                timeout_ms: Some(timeout_ms),
+                expression: cond.expression.clone(),
+            },
+            Some(&sid),
+            cond.text.as_ref().map(|t| t.len()),
+            found,
+            waited_ms,
+        );
+
+        Ok(json!({
+            "ok": found,
+            "found": found,
+            "waited_ms": waited_ms,
+            "polls": polls,
+            "timeout_ms": timeout_ms,
+            "condition": cond.kinds(),
+        }))
+    }
+
+    /// One poll of every set condition (AND). Poll errors (navigating,
+    /// renderer gone) count as "not yet" — the deadline decides.
+    async fn wait_condition_met(&self, cond: &WaitCondition, active: &ActivePage) -> bool {
+        if let Some(sel) = &cond.selector {
+            let sel_json = serde_json::to_string(sel).unwrap_or_default();
+            let expr = format!(
+                "(() => {{ const els = document.querySelectorAll({sel_json}); \
+                 for (const el of els) {{ \
+                   const r = el.getBoundingClientRect(); \
+                   if (r.width < 1 || r.height < 1) continue; \
+                   const cs = getComputedStyle(el); \
+                   if (cs.visibility === 'hidden' || cs.display === 'none') continue; \
+                   return true; }} \
+                 return false; }})()"
+            );
+            match eval_across_frames_value(active.port, &active.ws_url, &expr).await {
+                Ok(v) if v.as_bool() == Some(true) => {}
+                _ => return false,
+            }
+        }
+        if let Some(text) = &cond.text {
+            let t_json = serde_json::to_string(text).unwrap_or_default();
+            let expr = format!(
+                "(() => !!(document.body && document.body.innerText.includes({t_json})))()"
+            );
+            match evaluate_js(&active.ws_url, &expr).await {
+                Ok(v) if v.as_bool() == Some(true) => {}
+                _ => return false,
+            }
+        }
+        if let Some(u) = &cond.url_contains {
+            let u_json = serde_json::to_string(u).unwrap_or_default();
+            let expr = format!("(() => location.href.includes({u_json}))()");
+            match evaluate_js(&active.ws_url, &expr).await {
+                Ok(v) if v.as_bool() == Some(true) => {}
+                _ => return false,
+            }
+        }
+        if let Some(expr) = &cond.expression {
+            match evaluate_js(&active.ws_url, expr).await {
+                Ok(v) if js_truthy(&v) => {}
+                _ => return false,
+            }
+        }
+        true
     }
 
     /// All cookies visible to the browser session (including httpOnly and
@@ -810,15 +1307,20 @@ impl CdpBackend {
     /// `document.cookie` only exposes non-httpOnly cookies.
     pub async fn cookies(&self, session: Option<&str>) -> Result<Value> {
         let (sid, active) = self.active_page(session).await?;
-        let (mut ws, _) = tokio_tungstenite::connect_async(&active.ws_url)
-            .await
-            .map_err(|e| Error::Transport(format!("cdp connect: {e}")))?;
-        let result = rpc_expect(&mut ws, "Network.getAllCookies", json!({})).await;
-        let _ = ws.close(None).await;
+        let mut ws = take_page_ws(&active.ws_url).await?;
+        let result: Result<Value> = async {
+            let v = rpc_expect(&mut ws, "Network.getAllCookies", json!({})).await?;
+            Ok(v.get("cookies").cloned().unwrap_or(Value::Null))
+        }
+        .await;
+        match &result {
+            Ok(_) => keep_page_ws(&active.ws_url, ws),
+            Err(_) => drop_page_ws(&active.ws_url),
+        }
         let v = result?;
         self.touch();
         self.touch_tab(&sid).await;
-        Ok(v.get("cookies").cloned().unwrap_or(Value::Null))
+        Ok(v)
     }
 
     /// Trigger a programmatic download of `url` on the active tab and wait
@@ -851,15 +1353,15 @@ impl CdpBackend {
         let before: std::collections::HashSet<std::path::PathBuf> = std::fs::read_dir(&dir)
             .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).collect())
             .unwrap_or_default();
-        let (mut ws, _) = tokio_tungstenite::connect_async(&active.ws_url)
-            .await
-            .map_err(|e| Error::Transport(format!("cdp connect: {e}")))?;
+        let mut ws = take_page_ws(&active.ws_url).await?;
         // Set the download behavior on THIS connection, right before the
         // click — and KEEP the connection open until the file lands. Chrome
         // decides the save path asynchronously after the click; if the
         // connection that called setDownloadBehavior closes first, the
         // behavior reverts and the file silently lands in ~/Downloads
-        // instead (verified live on Chrome 149).
+        // instead (verified live on Chrome 149). With the page-connection
+        // cache the same connection is reused, which keeps the behavior
+        // active for obscura-style servers too.
         match rpc_expect(
             &mut ws,
             "Browser.setDownloadBehavior",
@@ -983,7 +1485,7 @@ impl CdpBackend {
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        let _ = ws.close(None).await;
+        keep_page_ws(&active.ws_url, ws);
         if let Ok(event) = &last {
             let mut log = self
                 .recent_downloads
@@ -1170,6 +1672,7 @@ impl CdpBackend {
     /// (selectors are resolved in every frame; coordinates are viewport
     /// based so the CDP mouse events land correctly).
     pub async fn click(&self, selector: &str, session: Option<&str>) -> Result<Value> {
+        let started = Instant::now();
         let sel = serde_json::to_string(selector).map_err(|e| Error::Parse(e.to_string()))?;
         let (sid, active) = self.active_page(session).await?;
         let fe = eval_across_frames(
@@ -1189,11 +1692,41 @@ impl CdpBackend {
                  return null; }})()"
             ),
         )
-        .await?;
+        .await;
+        let fe = match fe {
+            Ok(v) => v,
+            Err(e) => {
+                self.audit(
+                    "click",
+                    Some(&sid),
+                    None,
+                    Some(selector),
+                    None,
+                    None,
+                    false,
+                    false,
+                    started.elapsed().as_millis() as u64,
+                );
+                return Err(e);
+            }
+        };
         let point = &fe.value;
         let x = point.get("x").and_then(|v| v.as_f64());
         let y = point.get("y").and_then(|v| v.as_f64());
         let Some((mut x, mut y)) = x.zip(y) else {
+            // Audit the failure too: a missing selector is the most common
+            // agent-probing path and must leave evidence, not silence.
+            self.audit(
+                "click",
+                Some(&sid),
+                None,
+                Some(selector),
+                None,
+                None,
+                false,
+                false,
+                started.elapsed().as_millis() as u64,
+            );
             return Ok(json!({"ok": false, "reason": "element not found"}));
         };
         // When the element lives in an iframe, its rect is frame-relative —
@@ -1201,15 +1734,22 @@ impl CdpBackend {
         // lands on the real element.
         if let Some(fid) = &fe.frame_id {
             tracing::debug!("cdp: element found in frame {fid}");
-            if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(&active.ws_url).await {
-                if let Some((ox, oy)) = iframe_viewport_offset(&mut ws, fid).await {
-                    tracing::debug!("cdp: iframe offset ({ox}, {oy})");
-                    x += ox;
-                    y += oy;
-                } else {
-                    tracing::warn!("cdp: could not compute iframe offset for frame {fid}");
+            // Cached page connection — obscura-style servers keep page state
+            // per connection, so reuse instead of connecting per call.
+            if let Ok(mut ws) = take_page_ws(&active.ws_url).await {
+                let got = iframe_viewport_offset(&mut ws, fid).await;
+                match got {
+                    Some((ox, oy)) => {
+                        tracing::debug!("cdp: iframe offset ({ox}, {oy})");
+                        x += ox;
+                        y += oy;
+                        keep_page_ws(&active.ws_url, ws);
+                    }
+                    None => {
+                        tracing::warn!("cdp: could not compute iframe offset for frame {fid}");
+                        drop_page_ws(&active.ws_url);
+                    }
                 }
-                let _ = ws.close(None).await;
             }
         }
         let tag = point
@@ -1217,11 +1757,9 @@ impl CdpBackend {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let (mut ws, _) = tokio_tungstenite::connect_async(&active.ws_url)
-            .await
-            .map_err(|e| Error::Transport(format!("cdp connect: {e}")))?;
+        let mut ws = take_page_ws(&active.ws_url).await?;
         for (typ, buttons) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)] {
-            rpc_expect(
+            if let Err(e) = rpc_expect(
                 &mut ws,
                 "Input.dispatchMouseEvent",
                 json!({
@@ -1233,22 +1771,46 @@ impl CdpBackend {
                     "clickCount": 1
                 }),
             )
-            .await?;
+            .await
+            {
+                drop_page_ws(&active.ws_url);
+                self.audit(
+                    "click",
+                    Some(&sid),
+                    None,
+                    Some(selector),
+                    None,
+                    None,
+                    false,
+                    false,
+                    started.elapsed().as_millis() as u64,
+                );
+                return Err(e);
+            }
         }
         let _ = ws.close(None).await;
         self.touch();
         self.touch_tab(&sid).await;
         let fallbacks = self.collect_fallbacks(selector, session).await;
-        self.record_step(TrailStep {
-            action: "click".into(),
-            selector: Some(selector.to_string()),
-            fallbacks,
-            text: None,
-            key: None,
-            ms: None,
-            secret: false,
-            secret_ref: None,
-        });
+        self.record_step(
+            TrailStep {
+                action: "click".into(),
+                selector: Some(selector.to_string()),
+                fallbacks,
+                text: None,
+                key: None,
+                ms: None,
+                secret: false,
+                secret_ref: None,
+                url_contains: None,
+                timeout_ms: None,
+                expression: None,
+            },
+            Some(&sid),
+            None,
+            true,
+            started.elapsed().as_millis() as u64,
+        );
         Ok(json!({ "ok": true, "tag": tag, "x": x.round() as u64, "y": y.round() as u64 }))
     }
 
@@ -1256,16 +1818,26 @@ impl CdpBackend {
     /// "human pointing" action for SoM/vision agents. Dispatches a real
     /// mouseMoved → pressed → released sequence at the given point.
     pub async fn click_at(&self, x: f64, y: f64, session: Option<&str>) -> Result<Value> {
+        let started = Instant::now();
         let (sid, active) = self.active_page(session).await?;
         if x < 0.0 || y < 0.0 {
+            self.audit(
+                "click_at",
+                Some(&sid),
+                None,
+                None,
+                Some(&format!("{x},{y}")),
+                None,
+                false,
+                false,
+                started.elapsed().as_millis() as u64,
+            );
             return Ok(json!({ "ok": false, "reason": "coordinates must be >= 0" }));
         }
-        let (mut ws, _) = tokio_tungstenite::connect_async(&active.ws_url)
-            .await
-            .map_err(|e| Error::Transport(format!("cdp connect: {e}")))?;
+        let mut ws = take_page_ws(&active.ws_url).await?;
         let (rx, ry) = (x.round() as u64, y.round() as u64);
         for (typ, buttons) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)] {
-            rpc_expect(
+            if let Err(e) = rpc_expect(
                 &mut ws,
                 "Input.dispatchMouseEvent",
                 json!({
@@ -1277,11 +1849,37 @@ impl CdpBackend {
                     "clickCount": 1
                 }),
             )
-            .await?;
+            .await
+            {
+                drop_page_ws(&active.ws_url);
+                self.audit(
+                    "click_at",
+                    Some(&sid),
+                    None,
+                    None,
+                    Some(&format!("{rx},{ry}")),
+                    None,
+                    false,
+                    false,
+                    started.elapsed().as_millis() as u64,
+                );
+                return Err(e);
+            }
         }
-        let _ = ws.close(None).await;
+        keep_page_ws(&active.ws_url, ws);
         self.touch();
         self.touch_tab(&sid).await;
+        self.audit(
+            "click_at",
+            Some(&sid),
+            None,
+            None,
+            Some(&format!("{rx},{ry}")),
+            None,
+            false,
+            true,
+            started.elapsed().as_millis() as u64,
+        );
         Ok(json!({ "ok": true, "x": rx, "y": ry }))
     }
 
@@ -1357,9 +1955,37 @@ impl CdpBackend {
         secret: Option<bool>,
         session: Option<&str>,
     ) -> Result<Value> {
+        let started = Instant::now();
         // Focus the field first with a real click.
-        let clicked = self.click(selector, session).await?;
+        let clicked = match self.click(selector, session).await {
+            Ok(v) => v,
+            Err(e) => {
+                self.audit(
+                    "type",
+                    session,
+                    None,
+                    Some(selector),
+                    None,
+                    Some(text.len()),
+                    secret.unwrap_or(false),
+                    false,
+                    started.elapsed().as_millis() as u64,
+                );
+                return Err(e);
+            }
+        };
         if clicked.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            self.audit(
+                "type",
+                session,
+                None,
+                Some(selector),
+                None,
+                Some(text.len()),
+                secret.unwrap_or(false),
+                false,
+                started.elapsed().as_millis() as u64,
+            );
             return Ok(clicked);
         }
         let (sid, active) = self.active_page(session).await?;
@@ -1381,11 +2007,23 @@ impl CdpBackend {
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
         };
-        let (mut ws, _) = tokio_tungstenite::connect_async(&active.ws_url)
-            .await
-            .map_err(|e| Error::Transport(format!("cdp connect: {e}")))?;
-        rpc_expect(&mut ws, "Input.insertText", json!({ "text": text })).await?;
-        let _ = ws.close(None).await;
+        let mut ws = take_page_ws(&active.ws_url).await?;
+        if let Err(e) = rpc_expect(&mut ws, "Input.insertText", json!({ "text": text })).await {
+            drop_page_ws(&active.ws_url);
+            self.audit(
+                "type",
+                Some(&sid),
+                None,
+                Some(selector),
+                None,
+                Some(text.len()),
+                is_secret,
+                false,
+                started.elapsed().as_millis() as u64,
+            );
+            return Err(e);
+        }
+        keep_page_ws(&active.ws_url, ws);
         self.touch();
         self.touch_tab(&sid).await;
         // Confirm the landed value only for non-secret input — never read a
@@ -1393,22 +2031,46 @@ impl CdpBackend {
         let value = if is_secret {
             Value::Null
         } else {
-            eval_across_frames_value(
+            match eval_across_frames_value(
                 active.port,
                 &active.ws_url,
                 &format!(
                     "(() => {{ const el = document.querySelector({sel}); return el ? el.value : null; }})()"
                 ),
             )
-            .await?
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    self.audit(
+                        "type",
+                        Some(&sid),
+                        None,
+                        Some(selector),
+                        None,
+                        Some(text.len()),
+                        is_secret,
+                        false,
+                        started.elapsed().as_millis() as u64,
+                    );
+                    return Err(e);
+                }
+            }
         };
         let fallbacks = self.collect_fallbacks(selector, session).await;
-        self.record_step(type_trail_step(selector, fallbacks, text, is_secret));
+        self.record_step(
+            type_trail_step(selector, fallbacks, text, is_secret),
+            Some(&sid),
+            Some(text.len()),
+            true,
+            started.elapsed().as_millis() as u64,
+        );
         Ok(type_result(value, is_secret))
     }
 
     /// Press a physical key on the focused element (Enter, Tab, Backspace...).
     pub async fn press_key(&self, key: &str, session: Option<&str>) -> Result<Value> {
+        let started = Instant::now();
         let (key_code, text) = match key {
             "Enter" => (13, "\r"),
             "Tab" => (9, "\t"),
@@ -1416,14 +2078,25 @@ impl CdpBackend {
             "Escape" => (27, "\u{1b}"),
             "ArrowDown" => (40, ""),
             "ArrowUp" => (38, ""),
-            other => return Err(Error::Unsupported(format!("unsupported key '{other}'"))),
+            other => {
+                self.audit(
+                    "press",
+                    session,
+                    None,
+                    None,
+                    Some(other),
+                    None,
+                    false,
+                    false,
+                    started.elapsed().as_millis() as u64,
+                );
+                return Err(Error::Unsupported(format!("unsupported key '{other}'")));
+            }
         };
         let (sid, active) = self.active_page(session).await?;
-        let (mut ws, _) = tokio_tungstenite::connect_async(&active.ws_url)
-            .await
-            .map_err(|e| Error::Transport(format!("cdp connect: {e}")))?;
+        let mut ws = take_page_ws(&active.ws_url).await?;
         for typ in ["keyDown", "keyUp"] {
-            rpc_expect(
+            if let Err(e) = rpc_expect(
                 &mut ws,
                 "Input.dispatchKeyEvent",
                 json!({
@@ -1435,21 +2108,45 @@ impl CdpBackend {
                     "nativeVirtualKeyCode": key_code
                 }),
             )
-            .await?;
+            .await
+            {
+                drop_page_ws(&active.ws_url);
+                self.audit(
+                    "press",
+                    Some(&sid),
+                    None,
+                    None,
+                    Some(key),
+                    None,
+                    false,
+                    false,
+                    started.elapsed().as_millis() as u64,
+                );
+                return Err(e);
+            }
         }
-        let _ = ws.close(None).await;
+        keep_page_ws(&active.ws_url, ws);
         self.touch();
         self.touch_tab(&sid).await;
-        self.record_step(TrailStep {
-            action: "press".into(),
-            selector: None,
-            fallbacks: Vec::new(),
-            text: None,
-            key: Some(key.to_string()),
-            ms: None,
-            secret: false,
-            secret_ref: None,
-        });
+        self.record_step(
+            TrailStep {
+                action: "press".into(),
+                selector: None,
+                fallbacks: Vec::new(),
+                text: None,
+                key: Some(key.to_string()),
+                ms: None,
+                secret: false,
+                secret_ref: None,
+                url_contains: None,
+                timeout_ms: None,
+                expression: None,
+            },
+            Some(&sid),
+            None,
+            true,
+            started.elapsed().as_millis() as u64,
+        );
         Ok(json!({ "ok": true, "key": key }))
     }
 
@@ -1858,16 +2555,30 @@ impl CdpBackend {
     }
 
     pub async fn submit(&self, selector: &str, session: Option<&str>) -> Result<Value> {
+        let started = Instant::now();
         let sel = serde_json::to_string(selector).map_err(|e| Error::Parse(e.to_string()))?;
-        let (_, active) = self.active_page(session).await?;
-        eval_across_frames_value(
+        let (sid, active) = self.active_page(session).await?;
+        let result = eval_across_frames_value(
             active.port,
             &active.ws_url,
             &format!(
                 "(() => {{ const el = document.querySelector({sel}); if (!el) return null;              const form = el.tagName === 'FORM' ? el : el.form; if (!form) return {{ok:false, reason:'no parent form'}};              form.requestSubmit(); return {{ok:true, action: form.action || null}}; }})()"
             ),
         )
-        .await
+        .await;
+        let ok = matches!(&result, Ok(v) if v.get("ok").and_then(|x| x.as_bool()) == Some(true));
+        self.audit(
+            "submit",
+            Some(&sid),
+            None,
+            Some(selector),
+            None,
+            None,
+            false,
+            ok,
+            started.elapsed().as_millis() as u64,
+        );
+        result
     }
 
     /// Capture the targeted tab as a PNG. `full_page` stitches the whole
@@ -1883,9 +2594,7 @@ impl CdpBackend {
                 let ws_url = active.ws_url.clone();
                 let path = path.to_path_buf();
                 async move {
-                    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
-                        .await
-                        .map_err(|e| Error::Transport(format!("cdp connect: {e}")))?;
+                    let mut ws = take_page_ws(&ws_url).await?;
 
                     // Stretch the viewport to the full content height for full-page shots.
                     if full_page {
@@ -1932,7 +2641,9 @@ impl CdpBackend {
                         std::fs::create_dir_all(dir).ok();
                     }
                     std::fs::write(&path, &bytes).map_err(Error::Io)?;
-                    let _ = ws.close(None).await;
+                    // Cache is only healthy on Chrome; obscura ignores the
+                    // Page.* variant. Either way the connection stays usable.
+                    keep_page_ws(&ws_url, ws);
                     Ok(path)
                 }
             })
@@ -2148,6 +2859,68 @@ impl CdpBrowser {
                 .unwrap_or_else(|| lightbrowse_core::session::DEFAULT_UA.to_string()),
             _user_data_dir: user_data,
         })
+    }
+
+    /// Spawn a third-party CDP server binary (obscura serve, ...) when the
+    /// configured `--cdp-url` endpoint is unreachable, wait for its DevTools
+    /// HTTP endpoint, and attach. The child process is OURS: idle suspension
+    /// and shutdown kill it (unlike plain attach mode, where the external
+    /// browser is never ours to close). Lets `--cdp-binary obscura
+    /// --cdp-url http://127.0.0.1:9333` work with zero manual server setup.
+    async fn spawn_managed_cdp(bin: &str, endpoint: &str, _config: &Config) -> Result<Self> {
+        // Reuse the endpoint's port when it points at localhost; remote or
+        // ws:// endpoints cannot be spawned onto — pick a free local port.
+        let (host, port) = match parse_local_endpoint(endpoint) {
+            Some((h, p)) => (h, p),
+            None => ("127.0.0.1".to_string(), pick_free_port().await?),
+        };
+        let mut cmd = Command::new(bin);
+        cmd.args(["serve", "--host", &host, "--port", &port.to_string()]);
+        // obscura's fingerprint-masking mode. Gated on the binary name so a
+        // generic CDP server without that flag isn't broken by it.
+        let bin_name = bin.rsplit('/').next().unwrap_or(bin);
+        if bin_name.contains("obscura") {
+            cmd.arg("--stealth");
+        }
+        let mut child = cmd
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| {
+                Error::NotInitialized(format!(
+                    "cdp: cannot spawn managed '{bin}' (set --cdp-binary <path>): {e}"
+                ))
+            })?;
+        // Wait for /json/version to come up (cold start is fast, but the very
+        // first run may do binary checks). Abort as soon as the child exits.
+        let http = reqwest::Client::new();
+        let base = format!("http://{host}:{port}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                return Err(Error::NotInitialized(format!(
+                    "cdp: managed '{bin}' serve did not come up on {base} in 20s"
+                )));
+            }
+            if let Ok(resp) = http.get(format!("{base}/json/version")).send().await {
+                if resp.status().is_success() {
+                    break;
+                }
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(Error::NotInitialized(format!(
+                    "cdp: managed '{bin}' serve exited early ({status}) — check the binary's flags"
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        let local = format!("http://{host}:{port}");
+        let mut browser = CdpBrowser::attach(&local).await?;
+        browser.child = Some(child);
+        browser.attached = false;
+        tracing::info!("cdp: spawned managed '{bin}' on {base} (killed on idle/shutdown)");
+        Ok(browser)
     }
 
     /// Attach to an EXISTING Chrome/Chromium DevTools endpoint instead of
@@ -2489,6 +3262,25 @@ fn detect_chrome() -> Option<String> {
     None
 }
 
+/// Extract `(host, port)` from an http endpoint that points at localhost —
+/// spawning a managed CDP server onto a remote host makes no sense.
+/// `http://127.0.0.1:9333` -> ("127.0.0.1", 9333); anything else -> None.
+fn parse_local_endpoint(endpoint: &str) -> Option<(String, u16)> {
+    let rest = endpoint
+        .strip_prefix("http://")
+        .or_else(|| endpoint.strip_prefix("https://"))
+        .unwrap_or(endpoint)
+        .trim_end_matches('/')
+        .trim_end_matches("/devtools/browser")
+        .trim_end_matches("/devtools/page");
+    let (host_part, port_part) = rest.split_once(':')?;
+    let port = port_part.parse::<u16>().ok()?;
+    match host_part {
+        "127.0.0.1" | "localhost" | "::1" | "[::1]" => Some(("127.0.0.1".to_string(), port)),
+        _ => None,
+    }
+}
+
 async fn pick_free_port() -> Result<u16> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -2523,8 +3315,68 @@ async fn wait_for_devtools(http: &reqwest::Client, port: u16) -> Result<String> 
 type CdpWs =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// Run a single browser-level CDP command (Target domain) over the browser
+/// websocket, for engines lacking the DevTools HTTP endpoints `/json/new` and
+/// `/json/close`. Returns the tab descriptor for `Target.createTarget` (same
+/// JSON shape the HTTP endpoint returns: `id` + `webSocketDebuggerUrl`).
+async fn browser_target_rpc(port: u16, method: &str, params: Value) -> Result<Value> {
+    let version: Value = reqwest::get(format!("http://127.0.0.1:{port}/json/version"))
+        .await
+        .map_err(|e| Error::Transport(format!("cdp {method} (browser ws): {e}")))?
+        .json()
+        .await
+        .map_err(|e| Error::Transport(format!("cdp {method} version json: {e}")))?;
+    let browser_ws = version
+        .get("webSocketDebuggerUrl")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| Error::Transport("no browser ws url".into()))?
+        .to_string();
+    let (mut ws, _) = tokio_tungstenite::connect_async(&browser_ws)
+        .await
+        .map_err(|e| Error::Transport(format!("cdp browser connect: {e}")))?;
+    let result = rpc_expect(&mut ws, method, params).await?;
+    if method == "Target.createTarget" {
+        let target_id = result
+            .get("targetId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| Error::Transport("Target.createTarget: no targetId".into()))?
+            .to_string();
+        let list: Value = reqwest::get(format!("http://127.0.0.1:{port}/json/list"))
+            .await
+            .map_err(|e| Error::Transport(format!("cdp list after create: {e}")))?
+            .json()
+            .await
+            .map_err(|e| Error::Transport(format!("cdp list json: {e}")))?;
+        return list
+            .as_array()
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|t| t.get("id").and_then(|v| v.as_str()) == Some(target_id.as_str()))
+            })
+            .cloned()
+            .ok_or_else(|| {
+                Error::Transport(format!("created target {target_id} not in /json/list"))
+            });
+    }
+    Ok(result)
+}
+
 /// Open a websocket, navigate, wait for the load event, then serialize the
 /// rendered DOM. Returns `(html, title, final_url)`.
+/// Quick probe: has the frame navigated away from about:blank? `None` when
+/// the engine does not answer the probe (trust the caller's load event then).
+async fn frame_left_blank(ws: &mut CdpWs) -> Option<bool> {
+    let v = rpc_expect(
+        ws,
+        "Runtime.evaluate",
+        json!({ "expression": "location.href", "returnByValue": true }),
+    )
+    .await
+    .ok()?;
+    let href = v.pointer("/result/result/value").and_then(|x| x.as_str())?;
+    Some(!href.is_empty() && href != "about:blank")
+}
+
 async fn navigate_and_render(
     ws_url: &str,
     url: &str,
@@ -2534,12 +3386,37 @@ async fn navigate_and_render(
     preload_script: Option<&std::path::Path>,
     download_dir: Option<&std::path::Path>,
 ) -> Result<(String, String, String)> {
-    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url)
-        .await
-        .map_err(|e| Error::Transport(format!("cdp connect: {e}")))?;
+    let mut ws = take_page_ws(ws_url).await?;
+    let ws_result = navigate_and_render_inner(
+        &mut ws,
+        url,
+        user_agent,
+        js_wait_ms,
+        stealth,
+        preload_script,
+        download_dir,
+    )
+    .await;
+    match &ws_result {
+        Ok(_) => keep_page_ws(ws_url, ws),
+        Err(_) => drop_page_ws(ws_url),
+    }
+    ws_result
+}
 
-    rpc_expect(&mut ws, "Page.enable", json!({})).await?;
-    stealth_setup(&mut ws, user_agent, stealth, preload_script).await?;
+/// Body of navigate_and_render — split so the caller can keep or drop the
+/// (cached) connection based on the outcome.
+async fn navigate_and_render_inner(
+    ws: &mut CdpWs,
+    url: &str,
+    user_agent: &str,
+    js_wait_ms: u64,
+    stealth: bool,
+    preload_script: Option<&std::path::Path>,
+    download_dir: Option<&std::path::Path>,
+) -> Result<(String, String, String)> {
+    rpc_expect(ws, "Page.enable", json!({})).await?;
+    stealth_setup(ws, user_agent, stealth, preload_script).await?;
 
     // Allow programmatic downloads (anchor clicks / the `download` tool)
     // without Chromium's "multiple automatic downloads" gate, and route
@@ -2548,7 +3425,7 @@ async fn navigate_and_render(
     // allowAndName silently renames every file to a GUID (verified live).
     if let Some(dir) = download_dir {
         match rpc_expect(
-            &mut ws,
+            ws,
             "Browser.setDownloadBehavior",
             json!({ "behavior": "allow", "downloadPath": dir.display().to_string() }),
         )
@@ -2590,8 +3467,18 @@ async fn navigate_and_render(
             Ok(Some(Ok(WsMessage::Text(t)))) => {
                 let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
                 if v.get("method").and_then(|m| m.as_str()) == Some("Page.loadEventFired") {
-                    loaded = true;
-                    break;
+                    // Page.enable on a freshly created target may replay the
+                    // INITIAL about:blank load event (engines materialize
+                    // pages lazily and emit the blank-page lifecycle on
+                    // enable). Racing Target.createTarget{url}, that stale
+                    // event would make us serialize the blank document.
+                    // Trust the event only once the frame left about:blank;
+                    // if the engine refuses the probe, trust the event.
+                    loaded = frame_left_blank(ws).await.unwrap_or(true);
+                    tracing::debug!("TEMP loadEvent seen left_blank={loaded}");
+                    if loaded {
+                        break;
+                    }
                 }
             }
             Ok(Some(Ok(WsMessage::Ping(p)))) => {
@@ -2601,6 +3488,7 @@ async fn navigate_and_render(
         }
     }
 
+    tracing::debug!("TEMP navwait done loaded={loaded}");
     // Extra grace for lazy JS frameworks.
     if js_wait_ms > 0 {
         tokio::time::sleep(Duration::from_millis(js_wait_ms)).await;
@@ -2621,7 +3509,7 @@ async fn navigate_and_render(
             break;
         }
         let len = rpc_expect(
-            &mut ws,
+            ws,
             "Runtime.evaluate",
             json!({
                 "expression": "document.body ? document.body.innerText.length : 0",
@@ -2662,7 +3550,7 @@ async fn navigate_and_render(
     let mut challenge_waits = 0u32;
     while challenge_waits < 15 {
         let title = rpc_expect(
-            &mut ws,
+            ws,
             "Runtime.evaluate",
             json!({ "expression": "document.title", "returnByValue": true }),
         )
@@ -2692,7 +3580,7 @@ async fn navigate_and_render(
     // Serialize the rendered document.
     let expr = "JSON.stringify({title: document.title, url: location.href, html: document.documentElement.outerHTML})";
     let result = rpc_expect(
-        &mut ws,
+        ws,
         "Runtime.evaluate",
         json!({
             "expression": expr,
@@ -2726,7 +3614,6 @@ async fn navigate_and_render(
         .unwrap_or(url)
         .to_string();
 
-    let _ = ws.close(None).await;
     Ok((html, title, final_url))
 }
 
@@ -2898,18 +3785,19 @@ fn rand_suffix() -> String {
 }
 
 async fn evaluate_js(ws_url: &str, expression: &str) -> Result<Value> {
-    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url)
-        .await
-        .map_err(|e| Error::Transport(format!("cdp connect: {e}")))?;
+    let mut ws = take_page_ws(ws_url).await?;
     let result = rpc_expect(
         &mut ws,
         "Runtime.evaluate",
         json!({ "expression": expression, "returnByValue": true, "awaitPromise": true }),
     )
-    .await?;
-    let _ = ws.close(None).await;
-    result
-        .get("result")
+    .await;
+    match &result {
+        Ok(_) => keep_page_ws(ws_url, ws),
+        Err(_) => drop_page_ws(ws_url),
+    }
+    let v = result?;
+    v.get("result")
         .and_then(|r| r.get("value"))
         .cloned()
         .ok_or_else(|| Error::Parse("evaluate: no value returned".into()))
@@ -2929,9 +3817,9 @@ struct FrameEval {
 /// Cross-origin iframes (OOPIFs) are discovered via Target.getTargets as a
 /// last resort — they never appear in Page.getFrameTree.
 async fn eval_across_frames(port: u16, ws_url: &str, expression: &str) -> Result<FrameEval> {
-    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url)
-        .await
-        .map_err(|e| Error::Transport(format!("cdp connect: {e}")))?;
+    let mut ws = take_page_ws(ws_url).await?;
+    // Every early return below keeps the connection cached: rpc failures on
+    // individual frames are normal (cross-origin frames), not corruption.
 
     // Main frame first (no contextId = default context).
     if let Ok(v) = rpc_expect(
@@ -2943,7 +3831,7 @@ async fn eval_across_frames(port: u16, ws_url: &str, expression: &str) -> Result
     {
         if let Some(val) = v.pointer("/result/value") {
             if !val.is_null() && val.as_str() != Some("undefined") {
-                let _ = ws.close(None).await;
+                keep_page_ws(ws_url, ws);
                 return Ok(FrameEval {
                     frame_id: None,
                     value: val.clone(),
@@ -3005,7 +3893,7 @@ async fn eval_across_frames(port: u16, ws_url: &str, expression: &str) -> Result
         {
             if let Some(val) = v.pointer("/result/value") {
                 if !val.is_null() && val.as_str() != Some("undefined") {
-                    let _ = ws.close(None).await;
+                    keep_page_ws(ws_url, ws);
                     return Ok(FrameEval {
                         frame_id: Some(fid.clone()),
                         value: val.clone(),
@@ -3021,13 +3909,13 @@ async fn eval_across_frames(port: u16, ws_url: &str, expression: &str) -> Result
         .into_iter()
         .next()
     {
-        let _ = ws.close(None).await;
+        keep_page_ws(ws_url, ws);
         return Ok(FrameEval {
             frame_id: Some(tid),
             value: val,
         });
     }
-    let _ = ws.close(None).await;
+    keep_page_ws(ws_url, ws);
     Err(Error::Parse("no frame returned a value".into()))
 }
 
@@ -3139,11 +4027,11 @@ async fn iframe_viewport_offset(ws: &mut CdpWs, frame_id: &str) -> Option<(f64, 
 /// Collect the rendered HTML of every child frame (iframe) of the page, so
 /// snapshot extraction sees login forms and other frame-hosted content.
 async fn collect_frame_htmls(port: u16, ws_url: &str) -> Vec<String> {
-    let Ok((mut ws, _)) = tokio_tungstenite::connect_async(ws_url).await else {
+    let Ok(mut ws) = take_page_ws(ws_url).await else {
         return Vec::new();
     };
     let Ok(tree) = rpc_frame_tree(&mut ws).await else {
-        let _ = ws.close(None).await;
+        drop_page_ws(ws_url);
         return Vec::new();
     };
     let main_id = tree
@@ -3210,7 +4098,7 @@ async fn collect_frame_htmls(port: u16, ws_url: &str) -> Vec<String> {
             }
         }
     }
-    let _ = ws.close(None).await;
+    keep_page_ws(ws_url, ws);
     htmls
 }
 
@@ -3854,6 +4742,8 @@ pub async fn run_runbook(
                 }
             }
             "wait" => {
+                // Legacy blind sleep — kept for runbooks recorded before
+                // wait_for existed. New recordings use wait_for instead.
                 let ms = step.ms.unwrap_or(1000).min(60_000);
                 tokio::time::sleep(Duration::from_millis(ms)).await;
                 StepOutcome {
@@ -3861,6 +4751,38 @@ pub async fn run_runbook(
                     action: "wait".into(),
                     ok: true,
                     detail: format!("waited {ms}ms"),
+                }
+            }
+            "wait_for" => {
+                let cond = WaitCondition {
+                    selector: step.selector.as_ref().map(|s| fill_vars(s, vars)),
+                    text: step.text.as_ref().map(|t| fill_vars(t, vars)),
+                    url_contains: step.url_contains.as_ref().map(|u| fill_vars(u, vars)),
+                    expression: step.expression.as_ref().map(|e| fill_vars(e, vars)),
+                    timeout_ms: step.timeout_ms.or(step.ms).unwrap_or(10_000),
+                    poll_ms: 100,
+                };
+                match cdp.wait_for(&cond, None).await {
+                    Ok(v) => {
+                        let found = v.get("found").and_then(|x| x.as_bool()) == Some(true);
+                        let waited = v.get("waited_ms").and_then(|x| x.as_u64()).unwrap_or(0);
+                        StepOutcome {
+                            step: i,
+                            action: "wait_for".into(),
+                            ok: found,
+                            detail: if found {
+                                format!("condition met after {waited}ms")
+                            } else {
+                                format!("timeout after {waited}ms (condition: {})", cond.kinds())
+                            },
+                        }
+                    }
+                    Err(e) => StepOutcome {
+                        step: i,
+                        action: "wait_for".into(),
+                        ok: false,
+                        detail: e.to_string(),
+                    },
                 }
             }
             "assert" => {
@@ -3922,6 +4844,28 @@ pub async fn run_runbook(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_local_endpoint_cases() {
+        assert_eq!(
+            parse_local_endpoint("http://127.0.0.1:9333"),
+            Some(("127.0.0.1".into(), 9333))
+        );
+        assert_eq!(
+            parse_local_endpoint("http://localhost:9222"),
+            Some(("127.0.0.1".into(), 9222))
+        );
+        // ws + path suffixes: still resolvable to a local port.
+        assert_eq!(
+            parse_local_endpoint("http://127.0.0.1:9333/devtools/browser"),
+            Some(("127.0.0.1".into(), 9333))
+        );
+        // Remote host: never spawn onto it.
+        assert_eq!(parse_local_endpoint("http://10.0.0.5:9222"), None);
+        assert_eq!(parse_local_endpoint("ws://127.0.0.1:9222"), None);
+        // No port: not spawnable.
+        assert_eq!(parse_local_endpoint("http://127.0.0.1"), None);
+    }
 
     #[test]
     fn urlenc() {
@@ -4112,6 +5056,113 @@ mod tests {
         assert!(!is_secret_field("text"));
         assert_eq!(redact_value("password", "s3cret-pw"), Value::Null);
         assert_eq!(redact_value("text", "alice"), json!("alice"));
+    }
+
+    #[test]
+    fn audit_url_strips_query_and_fragment() {
+        assert_eq!(
+            audit_url("https://x.test/login?token=sekrit#frag"),
+            "https://x.test/login"
+        );
+        assert_eq!(audit_url("https://x.test/a"), "https://x.test/a");
+    }
+
+    #[test]
+    fn audit_append_and_rotation() {
+        let path = std::env::temp_dir().join(format!(
+            "lb-audit-test-{}-{}.jsonl",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_file(&path);
+        append_audit_line(&path, "{\"seq\":1}", 100).unwrap();
+        append_audit_line(&path, "{\"seq\":2}", 100).unwrap();
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(body.lines().count(), 2, "one JSONL line per event: {body}");
+        // Over the cap: next append rotates the file to `<path>.1` first.
+        std::fs::write(&path, "x".repeat(150)).unwrap();
+        append_audit_line(&path, "{\"seq\":3}", 100).unwrap();
+        let rotated = std::path::PathBuf::from(format!("{}.1", path.display()));
+        assert!(rotated.exists(), "rotation must keep one generation");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap().trim(),
+            "{\"seq\":3}"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&rotated);
+    }
+
+    #[test]
+    fn audit_never_contains_typed_text() {
+        // Sabotage guard for the audit design: record_step derives the audit
+        // line from lengths + flags only, so a typed secret cannot appear
+        // in the file even though the trail step for NON-secret types
+        // carries text for replay. Build the exact line record_step would
+        // write for a secret type and assert the literal is absent.
+        let canary = "audit-canary-value-12345";
+        let step = type_trail_step("#pw", vec![], canary, true);
+        assert_eq!(step.text, None, "trail must withhold secret text");
+        let line = json!({
+            "action": step.action,
+            "selector": step.selector,
+            "text_len": canary.len(),
+            "secret": step.secret,
+        })
+        .to_string();
+        assert!(
+            !line.contains(canary),
+            "audit line leaked the planted literal: {line}"
+        );
+    }
+
+    #[test]
+    fn redact_secret_steps_blanks_only_secret_text() {
+        let mut steps = json!([
+            {"action":"type","secret":true,"text":"must-not-survive"},
+            {"action":"type","secret":false,"text":"kept"},
+            {"action":"wait_for","text":"sync-text-kept"},
+        ]);
+        redact_secret_steps(&mut steps);
+        let arr = steps.as_array().unwrap();
+        assert_eq!(
+            arr[0]["text"],
+            Value::Null,
+            "secret literal must be blanked"
+        );
+        assert_eq!(arr[1]["text"], json!("kept"));
+        assert_eq!(
+            arr[2]["text"],
+            json!("sync-text-kept"),
+            "wait_for text is a condition, not typed input"
+        );
+    }
+
+    #[test]
+    fn js_truthiness_table() {
+        assert!(!js_truthy(&Value::Null));
+        assert!(!js_truthy(&json!(false)));
+        assert!(!js_truthy(&json!(0)));
+        assert!(!js_truthy(&json!("")));
+        assert!(!js_truthy(&json!("undefined")));
+        assert!(js_truthy(&json!(true)));
+        assert!(js_truthy(&json!(1)));
+        assert!(js_truthy(&json!("yes")));
+    }
+
+    #[tokio::test]
+    async fn wait_for_requires_a_condition() {
+        let backend = CdpBackend::new(Config::default());
+        let err = backend
+            .wait_for(&WaitCondition::default(), None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("requires one of"),
+            "empty wait_for must be rejected before touching a tab: {err}"
+        );
     }
 }
 

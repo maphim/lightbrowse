@@ -64,7 +64,8 @@ CREATE TABLE IF NOT EXISTS runbooks (
     steps           TEXT NOT NULL,
     created_at      INTEGER NOT NULL,
     last_used_at    INTEGER NOT NULL,
-    success_count   INTEGER NOT NULL DEFAULT 0
+    success_count   INTEGER NOT NULL DEFAULT 0,
+    profile         TEXT
 );
 -- Content-addressed raw payloads behind reduced tool output (see artifacts.rs).
 CREATE TABLE IF NOT EXISTS raw_artifacts (
@@ -92,7 +93,10 @@ END;
 /// Apply the schema and run version-gated migrations.
 ///
 /// `user_version` history: `1` removed legacy `login-*` runbooks that could
-/// hold plaintext secrets; `2` added the `raw_artifacts` table. Both the
+/// hold plaintext secrets; `2` added the `raw_artifacts` table; `3` added
+/// the nullable `runbooks.profile` binding (which named profile a runbook
+/// was recorded under — replay under a different profile is refused).
+/// Both the
 /// `MemoryStore` and the [`ArtifactStore`] writer call this, so whichever opens
 /// the file first runs the pending migrations — no gate is ever skipped.
 pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
@@ -120,6 +124,27 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     if version < 2 {
         let _ = conn.execute_batch("PRAGMA user_version = 2");
     }
+    if version < 3 {
+        // Idempotent: a fresh DB already got the column from SCHEMA above.
+        let has_profile: bool = conn
+            .prepare("PRAGMA table_info(runbooks)")
+            .and_then(|mut stmt| {
+                let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                let mut found = false;
+                for c in cols {
+                    if c? == "profile" {
+                        found = true;
+                    }
+                }
+                Ok(found)
+            })
+            .unwrap_or(false);
+        if !has_profile {
+            conn.execute("ALTER TABLE runbooks ADD COLUMN profile TEXT", [])
+                .map_err(|e| Error::Parse(format!("memory schema v3: {e}")))?;
+        }
+        let _ = conn.execute_batch("PRAGMA user_version = 3");
+    }
     Ok(())
 }
 
@@ -132,6 +157,9 @@ fn now_secs() -> i64 {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
 }
+
+/// One runbook row: (name, url, steps_json, success_count, profile binding).
+pub type RunbookRow = (String, String, String, i64, Option<String>);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PageMeta {
@@ -462,29 +490,38 @@ impl MemoryStore {
     }
 
     /// Upsert a runbook (named action recipe) with its JSON steps.
-    pub fn save_runbook(&self, name: &str, url: &str, steps_json: &str) -> Result<()> {
+    /// `profile` binds the runbook to the named profile it was recorded
+    /// under (`None` = legacy/unbound, replayable under any profile).
+    pub fn save_runbook(
+        &self,
+        name: &str,
+        url: &str,
+        steps_json: &str,
+        profile: Option<&str>,
+    ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO runbooks (name, url, steps, created_at, last_used_at)
-             VALUES (?1, ?2, ?3, ?4, ?4)
-             ON CONFLICT(name) DO UPDATE SET url=excluded.url, steps=excluded.steps, last_used_at=excluded.last_used_at",
-            params![name, url, steps_json, now_secs()],
+            "INSERT INTO runbooks (name, url, steps, created_at, last_used_at, profile)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5)
+             ON CONFLICT(name) DO UPDATE SET url=excluded.url, steps=excluded.steps, last_used_at=excluded.last_used_at, profile=excluded.profile",
+            params![name, url, steps_json, now_secs(), profile],
         )
         .map_err(|e| Error::Parse(e.to_string()))?;
         Ok(())
     }
 
-    /// All runbooks: (name, url, steps_json, success_count).
-    pub fn list_runbooks(&self) -> Result<Vec<(String, String, String, i64)>> {
+    /// All runbooks: (name, url, steps_json, success_count, profile binding).
+    pub fn list_runbooks(&self) -> Result<Vec<RunbookRow>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT name, url, steps, success_count FROM runbooks ORDER BY last_used_at DESC",
+                "SELECT name, url, steps, success_count, profile FROM runbooks ORDER BY last_used_at DESC",
             )
             .map_err(|e| Error::Parse(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .map_err(|e| Error::Parse(e.to_string()))?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        });
+        let rows = rows.map_err(|e| Error::Parse(e.to_string()))?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r.map_err(|e| Error::Parse(e.to_string()))?);
@@ -493,12 +530,12 @@ impl MemoryStore {
     }
 
     /// Fetch one runbook by name.
-    pub fn get_runbook(&self, name: &str) -> Result<Option<(String, String, String, i64)>> {
+    pub fn get_runbook(&self, name: &str) -> Result<Option<RunbookRow>> {
         let conn = self.conn.lock().unwrap();
         let row = conn.query_row(
-            "SELECT name, url, steps, success_count FROM runbooks WHERE name = ?1",
+            "SELECT name, url, steps, success_count, profile FROM runbooks WHERE name = ?1",
             params![name],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         );
         match row {
             Ok(v) => Ok(Some(v)),
@@ -643,24 +680,32 @@ mod tests {
             "login-demo",
             "https://demo.test/login",
             r#"[{"action":"type"}]"#,
+            Some("agent1"),
         )
         .unwrap();
-        let (name, url, steps, cnt) = m.get_runbook("login-demo").unwrap().unwrap();
+        let (name, url, steps, cnt, profile) = m.get_runbook("login-demo").unwrap().unwrap();
         assert_eq!(name, "login-demo");
         assert_eq!(url, "https://demo.test/login");
         assert!(steps.contains("type"));
         assert_eq!(cnt, 0);
-        // upsert + success bump
+        assert_eq!(
+            profile.as_deref(),
+            Some("agent1"),
+            "profile binding round-trips"
+        );
+        // upsert + success bump (binding follows the latest save)
         m.save_runbook(
             "login-demo",
             "https://demo.test/login",
             r#"[{"action":"press"}]"#,
+            None,
         )
         .unwrap();
         m.runbook_success("login-demo").unwrap();
-        let (_, _, steps, cnt) = m.get_runbook("login-demo").unwrap().unwrap();
+        let (_, _, steps, cnt, profile) = m.get_runbook("login-demo").unwrap().unwrap();
         assert!(steps.contains("press"));
         assert_eq!(cnt, 1);
+        assert_eq!(profile, None, "legacy/unbound save clears the binding");
         assert_eq!(m.list_runbooks().unwrap().len(), 1);
     }
 
@@ -671,10 +716,16 @@ mod tests {
             "login-outlook",
             "https://o.test/login",
             r#"[{"action":"type","text":"plaintext-pw"}]"#,
+            None,
         )
         .unwrap();
-        m.save_runbook("checkout", "https://s.test", r#"[{"action":"click"}]"#)
-            .unwrap();
+        m.save_runbook(
+            "checkout",
+            "https://s.test",
+            r#"[{"action":"click"}]"#,
+            None,
+        )
+        .unwrap();
         assert_eq!(m.scrub_legacy_login_runbooks().unwrap(), 1);
         assert!(m.get_runbook("login-outlook").unwrap().is_none());
         assert!(m.get_runbook("checkout").unwrap().is_some());
@@ -715,6 +766,7 @@ mod tests {
             "login-fresh",
             "https://o.test",
             r#"[{"action":"type","secret":true,"text":null,"secret_ref":"{{PASSWORD}}"}]"#,
+            None,
         )
         .unwrap();
         drop(m);
@@ -723,6 +775,54 @@ mod tests {
             after.get_runbook("login-fresh").unwrap().is_some(),
             "one-time migration must not wipe redacted runbooks on later opens"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn migration_v3_adds_profile_column_to_legacy_db() {
+        let path =
+            std::env::temp_dir().join(format!("lb-v3-{}-{}.db", std::process::id(), now_secs()));
+        let p = path.to_str().unwrap();
+        let _ = std::fs::remove_file(&path);
+        {
+            // Pre-v3 shape: runbooks WITHOUT the profile column, version 2.
+            let raw = rusqlite::Connection::open(p).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE runbooks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    url TEXT NOT NULL,
+                    steps TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    last_used_at INTEGER NOT NULL,
+                    success_count INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO runbooks (name, url, steps, created_at, last_used_at)
+                VALUES ('legacy', 'https://l.test', '[{\"action\":\"click\"}]', 0, 0);
+                PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+        let m = MemoryStore::open(Some(p)).unwrap();
+        let (_, _, _, _, profile) = m.get_runbook("legacy").unwrap().unwrap();
+        assert_eq!(profile, None, "legacy rows migrate to unbound");
+        // Binding a re-saved runbook works after migration.
+        m.save_runbook("legacy", "https://l.test", "[]", Some("agent1"))
+            .unwrap();
+        let (_, _, _, _, profile) = m.get_runbook("legacy").unwrap().unwrap();
+        assert_eq!(profile.as_deref(), Some("agent1"));
+        let v: i64 = m
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 3);
+        drop(m);
+        // Reopen: migration must be idempotent (no duplicate-column error).
+        let m2 = MemoryStore::open(Some(p)).unwrap();
+        assert!(m2.get_runbook("legacy").unwrap().is_some());
+        drop(m2);
         let _ = std::fs::remove_file(&path);
     }
 

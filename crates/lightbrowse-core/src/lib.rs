@@ -14,6 +14,7 @@ pub mod diff;
 pub mod error;
 pub mod extract;
 pub mod page;
+pub mod profiles;
 pub mod proxy;
 pub mod reduce;
 pub mod service;

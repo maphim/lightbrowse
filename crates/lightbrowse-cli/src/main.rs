@@ -44,8 +44,22 @@ struct Cli {
     /// Persistent Chrome profile directory. Set this to keep logins
     /// (cookies, localStorage) alive across runs — e.g. for Gmail or
     /// brokerage accounts. Default: temp profile (stateless).
-    #[arg(long, global = true)]
+    /// Mutually exclusive with --profile-name.
+    #[arg(long, global = true, conflicts_with = "profile_name")]
     profile: Option<std::path::PathBuf>,
+    /// Registered profile NAME (see `profile create`) — resolves to its
+    /// directory under ~/.config/lightbrowse/profiles/<name>. Unknown
+    /// names are a hard error (never a silent temp-profile fallback), so
+    /// agents can be confined to a designated low-value profile.
+    /// Also settable via LIGHTBROWSE_PROFILE_NAME.
+    #[arg(long, global = true)]
+    profile_name: Option<String>,
+    /// Append-only operation-audit JSONL log (navigate/click/type/press/
+    /// submit/click_at/evaluate/wait_for with ts+session+profile+target;
+    /// typed text is recorded as length only, never the literal).
+    /// Default: off. Also settable via LIGHTBROWSE_AUDIT_LOG.
+    #[arg(long, global = true)]
+    audit_log: Option<std::path::PathBuf>,
     /// Route all traffic through a proxy — http://host:port,
     /// https://host:port, socks5://host:port or socks5h://host:port
     /// (SOCKS5 with DNS via proxy, recommended for geo-bypass).
@@ -62,6 +76,13 @@ struct Cli {
     /// Also settable via LIGHTBROWSE_CDP_URL.
     #[arg(long, global = true)]
     cdp_url: Option<String>,
+    /// CDP server binary to MANAGE when --cdp-url is unreachable: spawned as
+    /// `<bin> serve --host 127.0.0.1 --port <port>` (obscura also gets
+    /// --stealth) and killed on idle like our own Chrome. Lets
+    /// `--cdp-binary obscura` work with zero manual server setup.
+    /// Also settable via LIGHTBROWSE_CDP_BINARY.
+    #[arg(long, global = true)]
+    cdp_binary: Option<String>,
     /// Directory for browser downloads (programmatic `download` tool).
     /// Also settable via LIGHTBROWSE_DOWNLOAD_DIR. Default: ~/Downloads.
     #[arg(long, global = true)]
@@ -105,6 +126,46 @@ enum VaultCmd {
     },
     /// Delete an entry.
     Delete { name: String },
+}
+
+#[derive(Subcommand)]
+enum ProfileCmd {
+    /// Create a named profile (dir + registry entry). Idempotent.
+    Create {
+        /// Profile name: ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$
+        name: String,
+    },
+    /// List registered profiles (name, path, last-used, exists).
+    List,
+    /// Metadata health for one profile — no browser is spawned and no
+    /// login state is claimed (existence/size/cookies-file/lock only).
+    Health { name: String },
+}
+
+#[derive(Subcommand)]
+enum AuditCmd {
+    /// Export the operation-audit JSONL log: parse-validate every line,
+    /// apply filters, print JSON (default) or raw JSONL (`--format jsonl`).
+    Export {
+        /// Audit file to read. Default: --audit-log / $LIGHTBROWSE_AUDIT_LOG.
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
+        /// Output format: json | jsonl.
+        #[arg(long, default_value = "json")]
+        format: String,
+        /// Keep only events for this session id.
+        #[arg(long)]
+        session: Option<String>,
+        /// Keep only events with this action (e.g. click, navigate).
+        #[arg(long)]
+        action: Option<String>,
+        /// Keep only events with ts_ms >= this value.
+        #[arg(long)]
+        since: Option<i64>,
+        /// Maximum events to emit (after filtering, file order).
+        #[arg(long)]
+        limit: Option<usize>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -293,12 +354,31 @@ enum Cmd {
         #[arg(long, default_value = "auto", value_parser = parse_engine)]
         engine: Engine,
     },
+    /// Manage named browser profiles (create/list/health).
+    Profile {
+        #[command(subcommand)]
+        cmd: ProfileCmd,
+    },
+    /// Read back the operation-audit log (`audit export`).
+    Audit {
+        #[command(subcommand)]
+        cmd: AuditCmd,
+    },
 }
 
 #[tokio::main]
 async fn main() -> lightbrowse_core::Result<()> {
     init_tracing();
     let cli = Cli::parse();
+
+    // Management commands are file-only: they must not resolve
+    // --profile-name, touch last-used, or create the memory DB/backends.
+    if let Cmd::Profile { cmd } = &cli.cmd {
+        return run_profile_cmd(cmd);
+    }
+    if let Cmd::Audit { cmd } = &cli.cmd {
+        return run_audit_cmd(&cli, cmd);
+    }
 
     let mut config = Config::default();
     // Headless-first: UI stays off unless explicitly requested (no GUI yet).
@@ -319,15 +399,60 @@ async fn main() -> lightbrowse_core::Result<()> {
             config.engine = e;
         }
     }
-    config.profile_dir = cli.profile.clone().or_else(|| {
+    // Profile resolution: a raw path (--profile / $LIGHTBROWSE_PROFILE) and
+    // a registered name (--profile-name / $LIGHTBROWSE_PROFILE_NAME) are
+    // mutually exclusive — both set (in any flag/env combination) is a hard
+    // error, never an implicit priority. An unknown name is likewise a hard
+    // error: silently falling back to a temp profile would lose logins.
+    let profile_path = cli.profile.clone().or_else(|| {
         std::env::var("LIGHTBROWSE_PROFILE")
             .ok()
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+    });
+    let profile_name = cli.profile_name.clone().or_else(|| {
+        std::env::var("LIGHTBROWSE_PROFILE_NAME")
+            .ok()
+            .filter(|s| !s.is_empty())
+    });
+    if profile_path.is_some() && profile_name.is_some() {
+        return Err(lightbrowse_core::Error::Parse(
+            "both a profile path (--profile / LIGHTBROWSE_PROFILE) and a profile name \
+             (--profile-name / LIGHTBROWSE_PROFILE_NAME) were given — choose exactly one"
+                .into(),
+        ));
+    }
+    if let Some(name) = &profile_name {
+        let registry = lightbrowse_core::profiles::ProfileRegistry::open_default()
+            .map_err(lightbrowse_core::Error::Parse)?;
+        let dir = registry
+            .resolve(name)
+            .map_err(lightbrowse_core::Error::Parse)?;
+        registry
+            .touch(name)
+            .map_err(lightbrowse_core::Error::Parse)?;
+        config.profile_dir = Some(dir);
+        config.profile_name = Some(name.clone());
+    } else {
+        config.profile_dir = profile_path;
+    }
+    config.audit_log = cli.audit_log.clone().or_else(|| {
+        std::env::var("LIGHTBROWSE_AUDIT_LOG")
+            .ok()
+            .filter(|s| !s.is_empty())
             .map(std::path::PathBuf::from)
     });
     // Attach to an external Chrome (--cdp-url / LIGHTBROWSE_CDP_URL) instead
     // of spawning our own headless instance.
     config.cdp_url = cli.cdp_url.clone().or_else(|| {
         std::env::var("LIGHTBROWSE_CDP_URL")
+            .ok()
+            .filter(|s| !s.is_empty())
+    });
+    // Managed CDP server binary (obscura serve, ...) for when --cdp-url is
+    // unreachable — spawned + idle-killed by us, unlike plain attach.
+    config.cdp_binary = cli.cdp_binary.clone().or_else(|| {
+        std::env::var("LIGHTBROWSE_CDP_BINARY")
             .ok()
             .filter(|s| !s.is_empty())
     });
@@ -638,7 +763,15 @@ async fn main() -> lightbrowse_core::Result<()> {
                             lightbrowse_core::Error::Parse(format!("runbook serialize: {e}"))
                         })?;
                         let rb_name = format!("login-{name}");
-                        if memory.save_runbook(&rb_name, cur_url, &steps_json).is_ok() {
+                        if memory
+                            .save_runbook(
+                                &rb_name,
+                                cur_url,
+                                &steps_json,
+                                config.profile_name.as_deref(),
+                            )
+                            .is_ok()
+                        {
                             runbook_saved = json!(rb_name);
                         }
                     }
@@ -850,6 +983,10 @@ async fn main() -> lightbrowse_core::Result<()> {
             }
             print_json(&json!({ "topic": topic, "pages": results.len(), "results": results }));
         }
+        // Handled before backend construction (file-only commands).
+        Cmd::Profile { .. } | Cmd::Audit { .. } => {
+            unreachable!("profile/audit commands return early in main()")
+        }
         Cmd::Serve {
             port,
             host,
@@ -1003,6 +1140,154 @@ async fn main() -> lightbrowse_core::Result<()> {
                 server = server.with_artifacts(artifacts);
             }
             server.run().await?;
+        }
+    }
+    Ok(())
+}
+
+/// `profile create|list|health` — registry-only, no browser involved.
+fn run_profile_cmd(cmd: &ProfileCmd) -> lightbrowse_core::Result<()> {
+    use lightbrowse_core::profiles::ProfileRegistry;
+    let registry = ProfileRegistry::open_default().map_err(lightbrowse_core::Error::Parse)?;
+    match cmd {
+        ProfileCmd::Create { name } => {
+            let (meta, existed) = registry
+                .create(name)
+                .map_err(lightbrowse_core::Error::Parse)?;
+            print_json(&json!({
+                "name": meta.name,
+                "path": meta.path.display().to_string(),
+                "created_at": meta.created_at,
+                "last_used_at": meta.last_used_at,
+                "existed": existed,
+            }));
+        }
+        ProfileCmd::List => {
+            let profiles: Vec<Value> = registry
+                .list()
+                .map_err(lightbrowse_core::Error::Parse)?
+                .into_iter()
+                .map(|m| {
+                    json!({
+                        "name": m.name,
+                        "path": m.path.display().to_string(),
+                        "created_at": m.created_at,
+                        "last_used_at": m.last_used_at,
+                        "exists": m.exists,
+                    })
+                })
+                .collect();
+            print_json(&json!({"count": profiles.len(), "profiles": profiles}));
+        }
+        ProfileCmd::Health { name } => {
+            let h = registry
+                .health(name)
+                .map_err(lightbrowse_core::Error::Parse)?;
+            print_json(&json!({
+                "name": h.name,
+                "path": h.path.display().to_string(),
+                "exists": h.exists,
+                "created_at": h.created_at,
+                "last_used_at": h.last_used_at,
+                "size_bytes": h.size_bytes,
+                "has_cookies": h.has_cookies,
+                "singleton_lock": h.singleton_lock,
+                "note": "metadata only — does not prove any login is alive",
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// `audit export` — read the append-only JSONL log, validate every line,
+/// filter, and emit JSON or JSONL. Corrupt lines are counted and skipped,
+/// never silently dropped from the count.
+fn run_audit_cmd(cli: &Cli, cmd: &AuditCmd) -> lightbrowse_core::Result<()> {
+    match cmd {
+        AuditCmd::Export {
+            file,
+            format,
+            session,
+            action,
+            since,
+            limit,
+        } => {
+            let path: std::path::PathBuf =
+                match file.clone().or_else(|| cli.audit_log.clone()).or_else(|| {
+                    std::env::var("LIGHTBROWSE_AUDIT_LOG")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from)
+                }) {
+                    Some(p) => p,
+                    None => {
+                        return Err(lightbrowse_core::Error::Parse(
+                            "no audit file: pass `audit export --file <path>` or enable \
+                         logging with --audit-log / LIGHTBROWSE_AUDIT_LOG on the \
+                         serve/mcp process that performed the actions"
+                                .into(),
+                        ));
+                    }
+                };
+            if format != "json" && format != "jsonl" {
+                return Err(lightbrowse_core::Error::Parse(format!(
+                    "audit export: unknown --format '{format}' (expected json|jsonl)"
+                )));
+            }
+            let text = std::fs::read_to_string(&path).map_err(|e| {
+                lightbrowse_core::Error::Parse(format!("reading audit log {}: {e}", path.display()))
+            })?;
+            let mut entries: Vec<Value> = Vec::new();
+            let mut raw_lines: Vec<String> = Vec::new();
+            let mut skipped: usize = 0;
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let v: Value = match serde_json::from_str(line) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        skipped += 1;
+                        continue;
+                    }
+                };
+                if let Some(want_session) = session {
+                    if v.get("session").and_then(|s| s.as_str()) != Some(want_session.as_str()) {
+                        continue;
+                    }
+                }
+                if let Some(want_action) = action {
+                    if v.get("action").and_then(|s| s.as_str()) != Some(want_action.as_str()) {
+                        continue;
+                    }
+                }
+                if let Some(since_ms) = since {
+                    let ts = v.get("ts_ms").and_then(|t| t.as_i64()).unwrap_or(0);
+                    if ts < *since_ms {
+                        continue;
+                    }
+                }
+                if let Some(max) = limit {
+                    if entries.len() >= *max {
+                        break;
+                    }
+                }
+                entries.push(v);
+                raw_lines.push(line.to_string());
+            }
+            if format == "jsonl" {
+                for l in &raw_lines {
+                    println!("{l}");
+                }
+            } else {
+                print_json(&json!({
+                    "file": path.display().to_string(),
+                    "count": entries.len(),
+                    "skipped_lines": skipped,
+                    "entries": entries,
+                }));
+            }
         }
     }
     Ok(())

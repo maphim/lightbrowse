@@ -1,0 +1,80 @@
+{
+  "binary": "lightbrowse 0.6.1",
+  "bin_path": "/home/anhnc/.local/bin/lightbrowse",
+  "machine": {
+    "platform": "linux",
+    "cpu_count": 8
+  },
+  "method": "fresh temp profile per cold run, first run discarded, median reported; CF pass = HTTP 200 + non-empty text + no known challenge markers (heuristic, see CF_MARKERS in tools/bench.py)",
+  "markers": [
+    "just a moment",
+    "attention required",
+    "checking your browser",
+    "__cf_chl",
+    "challenge-platform",
+    "cf-turnstile",
+    "enable javascript and cookies to continue",
+    "please enable javascript and cookies"
+  ],
+  "timestamp": "2026-12-16T13:03:12+0700",
+  "idle_rss": {
+    "self_ram_mb_median": 9.0,
+    "self_ram_mb_samples": [
+      9.0,
+      9.0,
+      9.0,
+      9.0,
+      9.0
+    ],
+    "cdp_running_at_idle": false,
+    "version": "0.6.1"
+  },
+  "cold_fetch": {
+    "fetch": {
+      "n": 10,
+      "median_ms": 134.9,
+      "min_ms": 128.2,
+      "max_ms": 166.8,
+      "stability": "stable",
+      "verdict": "OK"
+    },
+    "cdp": {
+      "n": 10,
+      "median_ms": 2153.1,
+      "min_ms": 2094.8,
+      "max_ms": 2279.4,
+      "stability": "stable",
+      "verdict": "OK"
+    }
+  },
+  "cloudflare": {
+    "headless": {
+      "https://example.com/": {
+        "pass": 20,
+        "challenge": 0,
+        "error": 0,
+        "n": 20,
+        "pass_rate": 1.0,
+        "verdict": "OK"
+      },
+      "https://voz.vn/": {
+        "pass": 1,
+        "challenge": 19,
+        "error": 0,
+        "n": 20,
+        "pass_rate": 0.05,
+        "verdict": "OK"
+      }
+    },
+    "headed-cdp-url": {
+      "https://example.com/": {
+        "verdict": "INCONCLUSIVE (no --cdp-url provided; headed rig not measured)",
+        "n": 0
+      },
+      "https://voz.vn/": {
+        "verdict": "INCONCLUSIVE (no --cdp-url provided; headed rig not measured)",
+        "n": 0
+      }
+    }
+  }
+}

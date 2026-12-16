@@ -73,7 +73,7 @@ impl Default for VaultPaths {
     }
 }
 
-fn dirs_config_dir() -> PathBuf {
+pub(crate) fn dirs_config_dir() -> PathBuf {
     if let Ok(d) = std::env::var("XDG_CONFIG_HOME") {
         if !d.is_empty() {
             return PathBuf::from(d);

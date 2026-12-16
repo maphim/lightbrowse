@@ -55,6 +55,14 @@ pub struct Config {
     /// (i.e. logins) survive restarts. When `None`, a fresh temp profile is
     /// used per Chromium instance (stateless).
     pub profile_dir: Option<std::path::PathBuf>,
+    /// Name of the registered profile `profile_dir` was resolved from
+    /// (`--profile-name`), when applicable. Used to bind runbooks to the
+    /// profile they were recorded under.
+    pub profile_name: Option<String>,
+    /// Append-only operation-audit JSONL file (`--audit-log`). `None`
+    /// disables auditing (the default — auditing is opt-in because the log
+    /// records which pages/selectors an agent acted on).
+    pub audit_log: Option<std::path::PathBuf>,
     /// Extra wait after the load event, for lazy-JS pages (milliseconds).
     pub js_wait_ms: u64,
     /// Attach to an EXISTING Chrome/Chromium DevTools endpoint instead of
@@ -62,6 +70,13 @@ pub struct Config {
     /// started with `--remote-debugging-port`, already logged in. Accepts
     /// `http://host:port` or `ws://.../devtools/browser/...`.
     pub cdp_url: Option<String>,
+    /// CDP server binary to MANAGE when `cdp_url` is unreachable: spawned as
+    /// `<bin> serve --host 127.0.0.1 --port <port>` (obscura also gets
+    /// `--stealth`) and killed on idle like our own Chrome — unlike plain
+    /// attach mode, where the external browser is never ours to close.
+    /// Enables `--cdp-binary obscura --cdp-url http://127.0.0.1:9333` with
+    /// zero manual server setup. Env: LIGHTBROWSE_CDP_BINARY.
+    pub cdp_binary: Option<String>,
     /// Directory for browser downloads (programmatic `download` tool and
     /// `Browser.setDownloadBehavior`). Default: the system Downloads dir.
     pub download_dir: Option<std::path::PathBuf>,
@@ -86,8 +101,11 @@ impl Default for Config {
             chrome_path: None,
             proxy: None,
             profile_dir: None,
+            profile_name: None,
+            audit_log: None,
             js_wait_ms: 800,
             cdp_url: None,
+            cdp_binary: None,
             download_dir: None,
             preload_script: None,
             stealth: true,
